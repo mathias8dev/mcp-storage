@@ -77,9 +77,15 @@ class Storage:
         )
         self._cache = Cache(self._root, self._space, cache_bytes) if s3 and cache_bytes else None
         self._replicas = self._root / "replicas" / self._space
+        from .admin import Administration
+        from .directories import Directories
         from .lifecycle import Lifecycle
+        from .versions import Versions
 
         self.lifecycle = Lifecycle(self)
+        self.versions = Versions(self)
+        self.directories = Directories(self)
+        self.admin = Administration(self)
 
     def _provider(self, rec: Record) -> Objects:
         return self._objects if rec.info.remote else self._local
@@ -105,6 +111,60 @@ class Storage:
 
     def stat(self, path: str) -> FileInfo:
         return self._record(path).info
+
+    def exists(self, path: str) -> bool:
+        """Check whether a logical file is registered, including archived names."""
+        from .model import Missing
+
+        try:
+            self.stat(path)
+        except Missing:
+            return False
+        return True
+
+    def set_metadata(self, path: str, metadata: dict[str, str], expected_sha256: str) -> FileInfo:
+        """Replace application-defined string attributes on the specified file."""
+        self._require(Permission.READ, Permission.WRITE)
+        with self._db.transaction() as c:
+            rec = self._db.lookup(c, path)
+            if rec.info.sha256 != expected_sha256:
+                raise Conflict("Content changed before metadata update")
+            c.execute(
+                files.update()
+                .where(self._db.scoped, files.c.path == path)
+                .values(meta=metadata_json(metadata))
+            )
+            return self._db.lookup(c, path).info
+
+    def append(self, path: str, data: bytes, expected_sha256: str) -> FileInfo:
+        """Append bytes, retaining the previous revision and detecting concurrent edits."""
+        self._require(Permission.READ, Permission.WRITE, Permission.DELETE)
+        rec = self._record(path)
+        if rec.info.sha256 != expected_sha256:
+            raise Conflict("File changed before append")
+        with tempfile.TemporaryFile(dir=self._root) as source:
+            for chunk in self._stream(rec):
+                source.write(chunk)
+            source.write(data)
+            source.seek(0)
+            return self.save(path, source, replace_sha256=expected_sha256)
+
+    def read_text(self, path: str) -> str:
+        """Read a complete UTF-8 document up to 256 KiB."""
+        info, raw = self.read_chunk(path, offset=0, length=262144)
+        if info.size > len(raw):
+            raise Invalid("Text too large, use chunked download")
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise Invalid("Not a UTF-8 file") from None
+
+    def write_text(self, path: str, text: str, expected_sha256: str | None = None) -> FileInfo:
+        """Create UTF-8 text or replace the matching prior revision."""
+        data = text.encode()
+        if len(data) > 262144:
+            raise Invalid("Use the transfer API for text above 256 KiB")
+        return self.save(path, data, replace_sha256=expected_sha256)
 
     def list_files(
         self,

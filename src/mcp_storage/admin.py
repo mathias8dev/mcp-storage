@@ -1,0 +1,218 @@
+"""Namespace accounting and bounded, operator-controlled maintenance."""
+
+import time
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+import sqlalchemy as sa
+
+from .catalog import blobs, files, garbage
+from .model import Conflict, Invalid, Permission, logical, page_size
+from .schema import history, policy, shares, transfers
+
+if TYPE_CHECKING:
+    from .storage import Storage
+
+
+@dataclass(frozen=True)
+class Quota:
+    limit_bytes: int | None
+    used_bytes: int
+    reserved_bytes: int
+    available_bytes: int | None
+
+
+@dataclass(frozen=True)
+class Usage:
+    path: str
+    files: int
+    logical_bytes: int
+
+
+@dataclass(frozen=True)
+class UsagePage:
+    groups: list[Usage]
+    next_cursor: str | None
+
+
+@dataclass(frozen=True)
+class Stats:
+    files: int
+    archived: int
+    trashed: int
+    versions: int
+    logical_bytes: int
+    distinct_live_bytes: int
+    saved_by_deduplication: int
+    retained_unique_bytes: int
+    encoded_local_bytes: int
+    encoded_cloud_bytes: int
+    shared_export_bytes: int
+    cache_bytes: int
+    hydrated_bytes: int
+    pending_cleanup: int
+
+
+class Administration:
+    def __init__(self, storage: "Storage"):
+        self.s = storage
+        self.db = storage._db
+        self.space = storage._space
+
+    def _quota(self, c: sa.Connection) -> Quota:
+        current = c.execute(sa.select(policy).where(policy.c.space == self.space)).one()
+        reserved = (
+            c.scalar(
+                sa.select(sa.func.sum(transfers.c.size)).where(
+                    transfers.c.space == self.space, transfers.c.state == "open"
+                )
+            )
+            or 0
+        )
+        available = (
+            None if current.quota is None else max(0, current.quota - current.used - reserved)
+        )
+        return Quota(current.quota, current.used, reserved, available)
+
+    def quota(self) -> Quota:
+        """Report retained unique original bytes and reserved uploads in this namespace."""
+        self.s._require(Permission.MANAGE)
+        with self.db.engine.connect() as c:
+            return self._quota(c)
+
+    def set_quota(self, limit_bytes: int | None) -> Quota:
+        """Configure the namespace quota atomically. None removes the ceiling."""
+        self.s._require(Permission.MANAGE)
+        if limit_bytes is not None and not 0 <= limit_bytes < 2**63:
+            raise Invalid("Invalid byte limit")
+        with self.db.transaction() as c:
+            current = self._quota(c)
+            if (
+                limit_bytes is not None
+                and current.used_bytes + current.reserved_bytes > limit_bytes
+            ):
+                raise Conflict("Quota would exclude already retained or reserved data")
+            c.execute(policy.update().where(policy.c.space == self.space).values(quota=limit_bytes))
+            return self._quota(c)
+
+    def stats(self) -> Stats:
+        """Account for unique payloads, active and retained names, replicas and pending collection."""
+        self.s._require(Permission.MANAGE, Permission.READ)
+        live = self.s.directories.size()
+        data = (
+            sa.select(blobs.c.remote, sa.func.sum(blobs.c.stored_size))
+            .where(blobs.c.space == self.space)
+            .group_by(blobs.c.remote)
+        )
+        with self.db.engine.connect() as c:
+            encoded = {k: int(v) for k, v in c.execute(data)}
+            previous = {
+                k: int(v)
+                for k, v in c.execute(
+                    sa.select(history.c.removed, sa.func.count())
+                    .where(history.c.space == self.space)
+                    .group_by(history.c.removed)
+                )
+            }
+            pending = c.scalar(
+                sa.select(sa.func.count()).select_from(garbage).where(garbage.c.space == self.space)
+            )
+            archived = c.scalar(
+                sa.select(sa.func.count())
+                .select_from(files)
+                .where(self.db.scoped, files.c.archived)
+            )
+            shared = c.scalar(
+                sa.select(sa.func.sum(shares.c.size)).where(shares.c.space == self.space)
+            )
+            used = self._quota(c).used_bytes
+        hydrated = sum(p.stat().st_size for p in self.s._replicas.glob("?" * 32) if p.is_file())
+        return Stats(
+            live.files,
+            int(archived or 0),
+            previous.get(True, 0),
+            previous.get(False, 0),
+            live.logical_bytes,
+            live.unique_bytes,
+            live.logical_bytes - live.unique_bytes,
+            used,
+            encoded.get(False, 0),
+            encoded.get(True, 0),
+            int(shared or 0),
+            self.s._cache.used() if self.s._cache else 0,
+            hydrated,
+            int(pending or 0),
+        )
+
+    def _groups(
+        self,
+        column: sa.ColumnElement[str],
+        directory: str,
+        cursor: str | None,
+        limit: int,
+        duplicates: bool,
+    ) -> UsagePage:
+        self.s._require(Permission.MANAGE, Permission.READ)
+        page_size(limit)
+        logical(directory, root=True)
+        amount = sa.func.count()
+        q = (
+            sa.select(column, amount, sa.func.sum(blobs.c.size))
+            .select_from(files.join(blobs))
+            .where(self.db.scoped)
+        )
+        if directory:
+            q = q.where(self.db.below(files.c.path, directory))
+        if cursor:
+            q = q.where(column > cursor)
+        q = q.group_by(column).order_by(column)
+        if duplicates:
+            q = q.having(amount > 1)
+        with self.db.engine.connect() as c:
+            rows = c.execute(q.limit(limit + 1)).all()
+        return UsagePage(
+            [Usage(k, n, int(v)) for k, n, v in rows[:limit]],
+            rows[limit - 1][0] if len(rows) > limit else None,
+        )
+
+    def analyze(
+        self, directory: str = "", cursor: str | None = None, limit: int = 100
+    ) -> UsagePage:
+        """Group logical bytes and file counts by immediate child, including archived files."""
+        p = files.c.path
+        start = len(directory) + 1 if directory else 0
+        suffix = sa.func.substr(p, start + 1)
+        slash = (sa.func.strpos if self.db.pg else sa.func.instr)(suffix, "/")
+        name = sa.case((slash > 0, sa.func.substr(p, 1, start + slash)), else_=p)
+        return self._groups(name, directory, cursor, limit, False)
+
+    def duplicates(self, cursor: str | None = None, limit: int = 100) -> UsagePage:
+        """Group duplicate live names by SHA-256. The group key is the digest."""
+        return self._groups(files.c.digest, "", cursor, limit, True)
+
+    def verify(self, path: str) -> dict[str, str]:
+        """Read the entire authoritative object and verify its original SHA-256."""
+        self.s._require(Permission.MANAGE, Permission.READ)
+        rec = self.s._record(path)
+        for _ in self.s._provider(rec).stream(rec):
+            pass
+        return {"sha256": rec.info.sha256, "status": "verified"}
+
+    def health(self) -> dict[str, bool]:
+        """Check the catalog and provider access without publishing a probe object."""
+        self.s._require(Permission.MANAGE)
+        self.quota()
+        self.s._objects.op.exists("health-probe")
+        return {"catalog": True, "provider": True, "cloud": self.s.cloud}
+
+    def cleanup(self, limit: int = 100) -> dict[str, int]:
+        """Collect expired resources. Age-based trash and history pruning must be configured."""
+        self.s._require(Permission.MANAGE)
+        page_size(limit)
+        removed = old = 0
+        if self.s._retention is not None:
+            self.s._require(Permission.DELETE)
+            cutoff = time.time_ns() - self.s._retention * 86400 * 10**9
+            removed = self.s.versions._expire(cutoff, True, limit)
+            old = self.s.versions._expire(cutoff, False, limit)
+        return {"trash": removed, "versions": old, "objects": self.s.collect(limit)}

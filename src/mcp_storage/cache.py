@@ -87,6 +87,10 @@ class Cache:
                     yield chunk
                 self._store(rec, temp)
 
+    def used(self) -> int:
+        with self._connection() as db:
+            return int(db.execute("SELECT coalesce(sum(length(data)),0) FROM cache").fetchone()[0])
+
     def evict(self, key: str | None = None) -> int:
         with self._connection() as db:
             if key is None:
