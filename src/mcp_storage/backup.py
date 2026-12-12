@@ -55,7 +55,7 @@ def snapshot(storage: Storage) -> str:
                 target = payload / f.sha256
                 if not target.exists():
                     with target.open("xb") as out:
-                        for chunk in storage._objects.stream(rec):
+                        for chunk in storage._provider(rec).stream(rec):
                             out.write(chunk)
                 manifest.write(json.dumps([f.path, f.sha256, f.codec, f.archived]) + "\n")
         result = _restic(
@@ -116,7 +116,7 @@ def restore_snapshot(storage: Storage, snapshot_id: str) -> int:
                 continue
             if current.sha256 != digest:
                 raise Conflict("Snapshot would replace a different file")
-            for _ in storage._objects.stream(storage._record(path)):
+            for _ in storage._provider(storage._record(path)).stream(storage._record(path)):
                 pass
         count = 0
         for path, digest, codec, archived in _entries(folder):

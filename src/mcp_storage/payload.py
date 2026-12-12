@@ -5,15 +5,18 @@ import lzma
 import os
 import tempfile
 from collections.abc import Generator, Iterator
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Protocol, cast
 
 import opendal
+import sqlalchemy as sa
 import zstandard as zstd
 
 from .catalog import Record
 from .model import S3, Codec, Compression, IntegrityError, Invalid, StorageError
+from .schema import blocks
 
 BLOCK = 1024 * 1024
 MAX_RANGE = 8 * BLOCK
@@ -39,10 +42,18 @@ def stage(source: Reader, target: IO[bytes]) -> tuple[str, int]:
     return sha.hexdigest(), size
 
 
+@dataclass(frozen=True)
+class Block:
+    offset: int
+    length: int
+    digest: str
+
+
 @contextmanager
 def encode(
     raw: IO[bytes], size: int, policy: Compression, root: Path
-) -> Iterator[tuple[IO[bytes], Codec, int]]:
+) -> Iterator[tuple[IO[bytes], Codec, int, list[Block]]]:
+    """Independently decodable frames. The catalog authenticates the exact stored frame."""
     if policy == Compression.AUTO:
         sample = raw.read(65536)
         raw.seek(0)
@@ -51,25 +62,45 @@ def encode(
             if len(zstd.ZstdCompressor(level=1).compress(sample)) < len(sample) * 0.95
             else Compression.NONE
         )
-    if policy == Compression.NONE or not size:
-        yield raw, Codec.RAW, size
-        return
-    with tempfile.TemporaryFile(dir=root) as encoded:
-        if policy == Compression.ARCHIVE:
-            codec = Codec.XZ
-            with lzma.LZMAFile(encoded, mode="wb", format=lzma.FORMAT_XZ, preset=6) as xz:
-                for chunk in consume(raw):
-                    xz.write(chunk)
-        else:
-            codec = Codec.ZSTD
-            zstd.ZstdCompressor(level=3, write_checksum=True).copy_stream(raw, encoded)
-        length = encoded.tell()
-        if length >= size:
+    if policy != Compression.NONE and size:
+        codec = Codec.XZ if policy == Compression.ARCHIVE else Codec.ZSTD
+        z = zstd.ZstdCompressor(level=3, write_checksum=True)
+        with tempfile.TemporaryFile(dir=root) as encoded:
+            index = []
+            for chunk in consume(raw):
+                frame = lzma.compress(chunk, preset=6) if codec == Codec.XZ else z.compress(chunk)
+                index.append(Block(encoded.tell(), len(frame), hashlib.sha256(frame).hexdigest()))
+                encoded.write(frame)
+            length = encoded.tell()
+            if length < size:
+                encoded.seek(0)
+                yield encoded, codec, length, index
+                return
             raw.seek(0)
-            yield raw, Codec.RAW, size
-        else:
-            encoded.seek(0)
-            yield encoded, codec, length
+    index = [
+        Block(i * BLOCK, len(chunk), hashlib.sha256(chunk).hexdigest())
+        for i, chunk in enumerate(consume(raw))
+    ]
+    raw.seek(0)
+    yield raw, Codec.RAW, size, index
+
+
+def store_index(c: sa.Connection, space: str, key: str, index: list[Block]) -> None:
+    for start in range(0, len(index), 256):
+        c.execute(
+            blocks.insert(),
+            [
+                dict(
+                    space=space,
+                    key=key,
+                    position=i,
+                    offset=entry.offset,
+                    length=entry.length,
+                    hash=entry.digest,
+                )
+                for i, entry in enumerate(index[start : start + 256], start)
+            ],
+        )
 
 
 @contextmanager
@@ -135,23 +166,47 @@ class Objects:
         if length != rec.info.size or digest.hexdigest() != rec.info.sha256:
             raise IntegrityError("Content hash mismatch")
 
-    def part(self, rec: Record, offset: int, length: int) -> bytes:
-        if rec.info.codec == Codec.RAW:
-            data = self.op.read(rec.key, offset=offset, size=length)
-            if len(data) != length:
-                raise IntegrityError("Short range read")
-            return data
+    def part(self, rec: Record, offset: int, length: int, engine: sa.Engine, space: str) -> bytes:
+        first, last = offset // BLOCK, (offset + length - 1) // BLOCK
+        with engine.connect() as c:
+            rows = c.execute(
+                sa.select(blocks)
+                .where(
+                    blocks.c.key == rec.key,
+                    blocks.c.space == space,
+                    blocks.c.position.between(first, last),
+                )
+                .order_by(blocks.c.position)
+            ).all()
         out = bytearray()
-        with closing(self.stream(rec)) as stream:
-            for chunk in stream:
-                if offset < len(chunk):
-                    out.extend(chunk[offset : offset + length - len(out)])
-                    if len(out) == length:
-                        break
-                offset = max(0, offset - len(chunk))
-        if len(out) != length:
-            raise IntegrityError("Short decoded range")
-        return bytes(out)
+        if not rows:
+            # v1 objects have no trusted block index. Consume the full verified stream.
+            for pos, chunk in enumerate(self.stream(rec)):
+                if first <= pos <= last:
+                    out.extend(chunk)
+        else:
+            if len(rows) != last - first + 1:
+                raise IntegrityError("Incomplete block index")
+            start = rows[0].offset
+            stop = rows[-1].offset + rows[-1].length
+            if stop - start > 2 * BLOCK * len(rows) or start < 0 or stop > rec.info.stored_size:
+                raise IntegrityError("Invalid block bounds")
+            data = self.op.read(rec.key, offset=start, size=stop - start)
+            for row in rows:
+                frame = data[row.offset - start : row.offset - start + row.length]
+                if hashlib.sha256(frame).hexdigest() != row.hash:
+                    raise IntegrityError("Corrupt object range")
+                if rec.info.codec == Codec.XZ:
+                    frame = lzma.decompress(frame, memlimit=128 * BLOCK)
+                elif rec.info.codec == Codec.ZSTD:
+                    frame = zstd.ZstdDecompressor().decompress(frame, max_output_size=BLOCK)
+                if len(frame) != min(BLOCK, rec.info.size - row.position * BLOCK):
+                    raise IntegrityError("Invalid decoded block")
+                out.extend(frame)
+        part = bytes(out[offset % BLOCK : offset % BLOCK + length])
+        if len(part) != length:
+            raise IntegrityError("Short verified range")
+        return part
 
     def signed_url(self, rec: Record, seconds: int) -> str:
         if not self.cloud or rec.info.codec != Codec.RAW:
@@ -164,4 +219,17 @@ class Objects:
         return req.url
 
     def remove(self, key: str) -> None:
-        self.op.delete(key)
+        if not self.cloud:
+            self.op.delete(key)
+            return
+        # Only random, immutable SDK keys reach this path. Remove explicit versions,
+        # including retries of staged uploads, without creating a B2 delete marker.
+        for _ in range(64):
+            try:
+                version = self.op.stat(key).version
+            except opendal.exceptions.NotFound:
+                return
+            self.op.delete(key, version=version)
+            if version is None:
+                return
+        raise StorageError("More object versions remain, retry cleanup")

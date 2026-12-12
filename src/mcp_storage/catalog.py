@@ -1,15 +1,29 @@
-"""Version 1 catalog. Every change of a logical name holds the namespace lock."""
+"""Version 2 catalog. Every change of a logical name holds the namespace lock."""
 
+import json
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection, RowMapping
 
-from .model import Codec, Conflict, FileInfo, Invalid, Missing, Page, logical
+from . import schema as v2
+from .model import (
+    Codec,
+    Conflict,
+    FileInfo,
+    Invalid,
+    Missing,
+    Page,
+    QuotaExceeded,
+    logical,
+    metadata_json,
+)
+from .schema import folders, history, policy, shares
 
 schema = sa.MetaData()
 spaces = sa.Table(
@@ -25,6 +39,7 @@ blobs = sa.Table(
     sa.Column("space", sa.ForeignKey(spaces.c.space), primary_key=True),
     sa.Column("digest", sa.String(64), primary_key=True),
     sa.Column("key", sa.String(32), unique=True, nullable=False),
+    sa.Column("remote", sa.Boolean, nullable=False),
     sa.Column("size", sa.BigInteger, nullable=False),
     sa.Column("stored_size", sa.BigInteger, nullable=False),
     sa.Column("codec", sa.String(8), nullable=False),
@@ -36,6 +51,8 @@ files = sa.Table(
     sa.Column("space", sa.String(63), primary_key=True),
     sa.Column("path", sa.String(1024), primary_key=True),
     sa.Column("digest", sa.String(64), nullable=False),
+    sa.Column("lineage", sa.String(32), nullable=False),
+    sa.Column("meta", sa.Text, nullable=False),
     sa.Column("archived", sa.Boolean, nullable=False),
     sa.ForeignKeyConstraint(["space", "digest"], ["mcs_blobs.space", "mcs_blobs.digest"]),
 )
@@ -46,6 +63,7 @@ garbage = sa.Table(
     schema,
     sa.Column("space", sa.ForeignKey(spaces.c.space), primary_key=True),
     sa.Column("key", sa.String(32), primary_key=True),
+    sa.Column("remote", sa.Boolean, nullable=False),
     sa.Column("after", sa.BigInteger, nullable=False),
 )
 sa.Index("mcs_collect", garbage.c.space, garbage.c.after)
@@ -55,6 +73,7 @@ sa.Index("mcs_collect", garbage.c.space, garbage.c.after)
 class Record:
     info: FileInfo
     key: str
+    lineage: str = ""
 
 
 def record(row: RowMapping) -> Record:
@@ -66,13 +85,44 @@ def record(row: RowMapping) -> Record:
             row["stored_size"],
             Codec(row["codec"]),
             row["archived"],
+            json.loads(row["meta"]),
+            row["remote"],
         ),
         row["key"],
+        row["lineage"],
     )
 
 
+def upgrade(c: Connection, pg: bool) -> None:
+    """Upgrade all v1 namespaces atomically under the schema creation lock."""
+    v2.schema.create_all(c)
+    if "lineage" in {col["name"] for col in sa.inspect(c).get_columns(files.name)}:
+        return
+    c.exec_driver_sql("ALTER TABLE mcs_files ADD COLUMN lineage VARCHAR(32)")
+    c.exec_driver_sql("ALTER TABLE mcs_files ADD COLUMN meta TEXT NOT NULL DEFAULT '{}'")
+    uid = "replace(gen_random_uuid()::text,'-','')" if pg else "lower(hex(randomblob(16)))"
+    c.exec_driver_sql("UPDATE mcs_files SET lineage=" + uid)
+    for table in ("mcs_blobs", "mcs_gc"):
+        c.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN remote BOOLEAN NOT NULL DEFAULT FALSE")
+        c.execute(
+            sa.text(
+                f"UPDATE {table} SET remote=TRUE WHERE space IN (SELECT space FROM mcs_spaces WHERE backend LIKE 's3:%')"
+            )
+        )
+    c.execute(spaces.update().where(spaces.c.version == 1).values(version=2))
+
+
 class Catalog:
-    def __init__(self, root: Path, space: str, backend: str, database_url: str | None):
+    def __init__(
+        self,
+        root: Path,
+        space: str,
+        backend: str,
+        database_url: str | None,
+        *,
+        local_origin: str | None = None,
+        quota: int | None = None,
+    ):
         self.space = space
         if database_url:
             url = sa.make_url(database_url)
@@ -95,6 +145,7 @@ class Catalog:
                 c.exec_driver_sql("PRAGMA foreign_keys=ON")
                 c.exec_driver_sql("BEGIN IMMEDIATE")
             schema.create_all(c)
+            upgrade(c, self.pg)
             if self.pg:
                 # The database may use a language-aware default collation. Directory
                 # boundaries always use byte order, including for existing v1 catalogs.
@@ -103,12 +154,25 @@ class Catalog:
                 )
             row = c.execute(sa.select(spaces).where(spaces.c.space == space)).first()
             if row is None:
-                c.execute(spaces.insert().values(space=space, backend=backend, version=1))
-            elif row.backend != backend or row.version != 1:
+                c.execute(spaces.insert().values(space=space, backend=backend, version=2))
+            elif row.version != 2 or row.backend not in (backend, local_origin):
                 raise Conflict("Catalog provider or schema version mismatch")
+            elif row.backend != backend:
+                c.execute(spaces.update().where(spaces.c.space == space).values(backend=backend))
+            current = c.execute(sa.select(policy).where(policy.c.space == space)).first()
+            if current is None:
+                used = (
+                    c.scalar(sa.select(sa.func.sum(blobs.c.size)).where(blobs.c.space == space))
+                    or 0
+                )
+                c.execute(policy.insert().values(space=space, quota=quota, used=used))
+            elif quota is not None and current.quota != quota:
+                raise Conflict("Configured quota differs from persisted quota")
         self.scoped = files.c.space == space
         self.joined = (
-            sa.select(files, blobs.c.key, blobs.c.codec, blobs.c.size, blobs.c.stored_size)
+            sa.select(
+                files, blobs.c.key, blobs.c.remote, blobs.c.codec, blobs.c.size, blobs.c.stored_size
+            )
             .select_from(files.join(blobs))
             .where(self.scoped)
         )
@@ -131,10 +195,10 @@ class Catalog:
             raise Missing("No such file")
         return record(row)
 
-    def _below(self, directory: str) -> sa.ColumnElement[bool]:
+    def below(self, column: sa.ColumnElement[str], directory: str) -> sa.ColumnElement[bool]:
         # In binary order the byte after '/' is '0'. This half-open range
         # also matches names containing literal SQL wildcards.
-        name = files.c.path.collate("C") if self.pg else files.c.path
+        name = column.collate("C") if self.pg else column
         return sa.and_(name >= directory + "/", name < directory + "0")
 
     def check_slot(self, c: Connection, path: str) -> None:
@@ -143,8 +207,12 @@ class Catalog:
         ancestors = ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
         # Independent EXISTS predicates let SQLite seek both keys instead of scanning a space.
         ancestor = sa.exists().where(self.scoped, files.c.path.in_(ancestors))
-        descendant = sa.exists().where(self.scoped, self._below(path))
-        if c.scalar(sa.select(sa.or_(ancestor, descendant))):
+        descendant = sa.exists().where(self.scoped, self.below(files.c.path, path))
+        explicit = sa.exists().where(
+            folders.c.space == self.space,
+            sa.or_(folders.c.path == path, self.below(folders.c.path, path)),
+        )
+        if c.scalar(sa.select(sa.or_(ancestor, descendant, explicit))):
             raise Conflict("Path or parent is occupied")
 
     def find_blob(self, c: Connection, digest: str) -> RowMapping | None:
@@ -154,9 +222,11 @@ class Catalog:
             .one_or_none()
         )
 
-    def queue(self, c: Connection, key: str, delay: int) -> None:
+    def queue(self, c: Connection, key: str, delay: int, remote: bool) -> None:
         c.execute(
-            garbage.insert().values(space=self.space, key=key, after=int(time.time()) + delay)
+            garbage.insert().values(
+                space=self.space, key=key, remote=remote, after=int(time.time()) + delay
+            )
         )
 
     def dequeue(self, c: Connection, key: str) -> None:
@@ -164,19 +234,98 @@ class Catalog:
         if c.execute(stmt).rowcount != 1:
             raise Conflict("Upload expired, retry the operation")
 
-    def attach(self, c: Connection, path: str, digest: str, archived: bool = False) -> Record:
+    def attach(
+        self,
+        c: Connection,
+        path: str,
+        digest: str,
+        archived: bool = False,
+        *,
+        lineage: str | None = None,
+        meta: str = "{}",
+    ) -> Record:
         c.execute(
-            files.insert().values(space=self.space, path=path, digest=digest, archived=archived)
+            files.insert().values(
+                space=self.space,
+                path=path,
+                digest=digest,
+                archived=archived,
+                lineage=lineage or uuid4().hex,
+                meta=meta,
+            )
         )
         return self.lookup(c, path)
 
-    def unlink(self, c: Connection, info: FileInfo) -> None:
-        c.execute(files.delete().where(self.scoped, files.c.path == info.path))
-        refs = sa.select(files.c.path).where(self.scoped, files.c.digest == info.sha256).limit(1)
-        if c.scalar(refs) is None:
-            stmt = blobs.delete().where(blobs.c.space == self.space, blobs.c.digest == info.sha256)
-            key = c.execute(stmt.returning(blobs.c.key)).scalar_one()
-            self.queue(c, key, 3600)
+    def usage(self, c: Connection, delta: int) -> None:
+        result = c.execute(
+            policy.update()
+            .where(
+                policy.c.space == self.space,
+                sa.or_(
+                    policy.c.quota.is_(None),
+                    policy.c.used + delta <= policy.c.quota,
+                    sa.literal(delta) <= 0,
+                ),
+            )
+            .values(used=policy.c.used + delta)
+        )
+        if result.rowcount != 1:
+            raise QuotaExceeded("Namespace quota exceeded")
+
+    def retain(self, c: Connection, rec: Record, removed: bool) -> str:
+        ident = uuid4().hex
+        f = rec.info
+        c.execute(
+            history.insert().values(
+                space=self.space,
+                id=ident,
+                lineage=rec.lineage,
+                removed=removed,
+                created=time.time_ns(),
+                path=f.path,
+                archived=f.archived,
+                digest=f.sha256,
+                meta=metadata_json(f.metadata),
+            )
+        )
+        return ident
+
+    def release(self, c: Connection, digest: str) -> None:
+        refs = sa.or_(
+            sa.exists().where(self.scoped, files.c.digest == digest),
+            sa.exists().where(history.c.space == self.space, history.c.digest == digest),
+        )
+        if not c.scalar(sa.select(refs)):
+            stmt = blobs.delete().where(blobs.c.space == self.space, blobs.c.digest == digest)
+            row = c.execute(stmt.returning(blobs)).one_or_none()
+            if row:
+                self.usage(c, -row.size)
+                self.queue(c, row.key, 3600, row.remote)
+
+    def erase_lineage(self, c: Connection, lineage: str, digest: str) -> None:
+        old = c.execute(
+            history.delete()
+            .where(history.c.space == self.space, history.c.lineage == lineage)
+            .returning(history.c.digest)
+        ).scalars()
+        for d in {digest, *old}:
+            self.release(c, d)
+        c.execute(
+            garbage.update()
+            .where(
+                garbage.c.space == self.space,
+                garbage.c.key.in_(
+                    sa.select(shares.c.id).where(
+                        shares.c.space == self.space, shares.c.lineage == lineage
+                    )
+                ),
+            )
+            .values(after=0)
+        )
+
+    def unlink(self, c: Connection, rec: Record) -> None:
+        c.execute(files.delete().where(self.scoped, files.c.path == rec.info.path))
+        self.erase_lineage(c, rec.lineage, rec.info.sha256)
 
     def page(
         self, directory: str, query: str | None, archived: bool, cursor: str | None, limit: int
@@ -184,10 +333,20 @@ class Catalog:
         if not 1 <= limit <= 500:
             raise Invalid("Page size must be 1–500")
         prefix = logical(directory, root=True) + "/" if directory else ""
-        p = files.c.path
+        p: sa.ColumnElement[str] = files.c.path
         filters = [self.scoped, files.c.archived == archived]
+        if query is None and not archived:
+            # Suffix '/' makes empty explicit folders indistinguishable from implicit ones.
+            source = sa.union_all(
+                sa.select(p.label("path")).where(*filters),
+                sa.select((folders.c.path + "/").label("path")).where(
+                    folders.c.space == self.space
+                ),
+            ).subquery()
+            p = source.c.path
+            filters = []
         if prefix:
-            filters.append(self._below(directory))
+            filters.extend([self.below(p, directory), p != prefix])
         if query is not None:
             if not query or len(query) > 256 or "\0" in query:
                 raise Invalid("Expected a non-empty search up to 256 characters")

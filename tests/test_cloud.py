@@ -69,12 +69,12 @@ def test_multipart_download_range_and_signature(factory, cloud):
         store.signed_url("movie", 3601)
     store.copy("movie", "duplicate")
     store.rename("duplicate", "copy")
-    assert client.list_objects_v2(Bucket=provider.bucket)["KeyCount"] == 1
+    # Shared URLs use separate expiring payloads so each can be revoked independently.
+    assert client.list_objects_v2(Bucket=provider.bucket)["KeyCount"] == 3
     text = b"transcript" * 10000
     store.save("log", text, compression=Compression.FAST)
     assert store.read("log") == text
-    with pytest.raises(Invalid):
-        store.signed_url("log")
+    assert httpx.get(store.signed_url("log")).content == text
 
 
 def test_cache_eviction_repair_and_stream_bypass(factory, cloud, tmp_path, monkeypatch):
@@ -101,3 +101,54 @@ def test_cache_eviction_repair_and_stream_bypass(factory, cloud, tmp_path, monke
         db.execute("UPDATE cache SET data=zeroblob(3)")
     assert store.read("two") == b"two" and requests[-1] == "two"
     assert store.clear_cache() == 2 and store.clear_cache() == 0
+
+
+def test_hybrid_lifecycle_and_versioned_cleanup(factory, cloud, tmp_path, monkeypatch):
+    import time
+
+    provider, client = cloud
+    client.put_bucket_versioning(
+        Bucket=provider.bucket, VersioningConfiguration={"Status": "Enabled"}
+    )
+    data = b"recording" * 300000
+    local = factory()
+    f = local.save("audio", data, compression=Compression.ARCHIVE)
+    local.close()
+    store = factory(s3=provider, hybrid=True)
+    file = next((tmp_path / "objects").glob("*/*"))
+    with pytest.raises(Invalid):
+        store.lifecycle.evict("audio")
+    from mcp_storage.payload import Objects
+
+    with monkeypatch.context() as m:
+
+        def fail(*args):
+            raise OSError("cloud offline")
+
+        m.setattr(Objects, "upload", fail)
+        with pytest.raises(OSError):
+            store.lifecycle.offload("audio")
+        assert file.exists() and not store.stat("audio").remote
+    assert store.lifecycle.offload("audio").remote and not file.exists()
+    assert store.read("audio", offset=1050001, length=555) == data[1050001:1050556]
+    store.lifecycle.hydrate("audio")
+    pinned = next((tmp_path / "replicas").glob("*/*"))
+    assert pinned.read_bytes() == data
+    assert b"".join(store.iter_bytes("audio")) == data
+    store.lifecycle.evict("audio")
+    assert not pinned.exists()
+    store.save("alias", data, compression=Compression.NONE)
+    first, second = [store.lifecycle.share("alias") for _ in range(2)]
+    assert httpx.get(first.url).content == data
+    store.lifecycle.revoke(first.share_id)
+    assert httpx.get(first.url).status_code == 404
+    assert httpx.get(second.url).content == data
+    store.lifecycle.revoke(second.share_id)
+    store.delete("alias", expected_sha256=f.sha256)
+    assert store.read("audio", length=20) == data[:20]
+    store.delete("audio", expected_sha256=f.sha256)
+    later = time.time() + 3700
+    monkeypatch.setattr(time, "time", lambda: later)
+    assert store.collect() == 1
+    result = client.list_object_versions(Bucket=provider.bucket)
+    assert not result.get("Versions") and not result.get("DeleteMarkers")

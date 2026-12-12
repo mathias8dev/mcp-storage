@@ -1,5 +1,6 @@
 """Stable value types. Logical names never become host paths or provider keys."""
 
+import json
 import os
 import re
 from collections.abc import Mapping
@@ -32,6 +33,21 @@ class Invalid(StorageError):
     pass
 
 
+class QuotaExceeded(StorageError):
+    pass
+
+
+class StorageFeature(StrEnum):
+    FILES = "files"
+    DIRECTORIES = "directories"
+    TRANSFERS = "transfers"
+    SHARING = "sharing"
+    LIFECYCLE = "lifecycle"
+    VERSIONING = "versioning"
+    BACKUP = "backup"
+    ADMIN = "admin"
+
+
 class Permission(StrEnum):
     READ = "read"
     WRITE = "write"
@@ -61,6 +77,8 @@ class FileInfo:
     stored_size: int
     codec: Codec
     archived: bool
+    metadata: dict[str, str] = field(default_factory=dict)
+    remote: bool = False
 
 
 @dataclass(frozen=True)
@@ -105,6 +123,23 @@ class S3:
         keys = ("BUCKET_NAME", "REGION", "ENDPOINT", "KEY_ID", "APPLICATION_KEY")
         values = [source.get(prefix + k, "") for k in keys]
         return cls(*values) if any(values) else None
+
+
+def metadata_json(values: dict[str, str]) -> str:
+    if len(values) > 64 or any(
+        not isinstance(k, str) or not k or not isinstance(v, str) for k, v in values.items()
+    ):
+        raise Invalid("Expected up to 64 string attributes")
+    encoded = json.dumps(values, sort_keys=True)
+    if len(encoded) > 16384:
+        raise Invalid("Metadata exceeds 16 KiB")
+    return encoded
+
+
+def page_size(limit: int) -> int:
+    if not 1 <= limit <= 500:
+        raise Invalid("Page size must be 1–500")
+    return limit
 
 
 def namespace_name(value: str) -> str:

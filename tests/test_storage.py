@@ -189,3 +189,53 @@ def test_directory_prefix_is_literal_and_case_sensitive(factory):
         with pytest.raises(Conflict):
             store.save(directory, b"more")
     store.save("a1", b"new")
+
+
+@pytest.mark.parametrize("mode", [Compression.NONE, Compression.FAST, Compression.ARCHIVE])
+def test_authenticated_ranges(factory, tmp_path, mode):
+    s = factory()
+    raw = b"0123456789" * 280000
+    f = s.save("file", raw, compression=mode)
+    assert s.read("file", offset=2000000, length=200000) == raw[2000000:2200000]
+    target = next((tmp_path / "objects").glob("*/*"))
+    with target.open("r+b") as fp:
+        fp.write(b"BAD")
+    # Independent frames can still authenticate an unaffected range.
+    assert s.read("file", offset=2400000, length=3) == raw[2400000:2400003]
+    with pytest.raises(IntegrityError):
+        s.read_chunk("file", offset=1, length=2, expected_sha256=f.sha256)
+
+
+def test_v1_migration_and_legacy_range_authentication(tmp_path):
+    import lzma
+    import sqlite3
+    from contextlib import closing
+
+    from mcp_storage import Storage
+
+    dest = tmp_path / "objects" / "old"
+    dest.mkdir(parents=True)
+    data = b"legacy" * 30000
+    payload = lzma.compress(data)
+    key = "e" * 32
+    digest = hashlib.sha256(data).hexdigest()
+    (dest / key).write_bytes(payload)
+    with closing(sqlite3.connect(tmp_path / "catalog.sqlite3")) as db, db:
+        db.executescript("""
+          CREATE TABLE mcs_spaces(space TEXT PRIMARY KEY,backend TEXT,version INTEGER);
+          CREATE TABLE mcs_files(space TEXT,path TEXT,digest TEXT,archived BOOLEAN,PRIMARY KEY(space,path));
+          CREATE TABLE mcs_blobs(space TEXT,digest TEXT,key TEXT,size INTEGER,stored_size INTEGER,codec TEXT,PRIMARY KEY(space,digest));
+          CREATE TABLE mcs_gc(space TEXT,key TEXT,after INTEGER,PRIMARY KEY(space,key));
+        """)
+        db.execute("INSERT INTO mcs_spaces VALUES ('old',?,1)", ("fs:" + str(dest),))
+        db.execute("INSERT INTO mcs_files VALUES ('old','data',?,0)", (digest,))
+        db.execute(
+            "INSERT INTO mcs_blobs VALUES ('old',?,?,?,?,'xz')",
+            (digest, key, len(data), len(payload)),
+        )
+    s = Storage(tmp_path, namespace="old")
+    assert s.read("data", offset=1300, length=200) == data[1300:1500]
+    (dest / key).write_bytes(payload[:-4] + b"oops")
+    with pytest.raises(IntegrityError):
+        s.read("data", offset=1, length=5)
+    s.close()

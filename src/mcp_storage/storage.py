@@ -22,9 +22,11 @@ from .model import (
     Page,
     Permission,
     logical,
+    metadata_json,
     namespace_name,
 )
-from .payload import MAX_RANGE, Objects, Reader, encode, stage
+from .payload import MAX_RANGE, Objects, Reader, encode, stage, store_index
+from .schema import blocks, shares
 
 
 class Storage:
@@ -38,6 +40,10 @@ class Storage:
         s3: S3 | None = None,
         database_url: str | None = None,
         cache_bytes: int = 0,
+        quota_bytes: int | None = None,
+        hybrid: bool = False,
+        import_hosts: Iterable[str] = (),
+        retention_days: int | None = None,
         permissions: Iterable[Permission] = tuple(Permission),
     ):
         if cache_bytes < 0:
@@ -46,9 +52,37 @@ class Storage:
         self._space = namespace_name(namespace)
         self._root = Path(root).resolve()
         self._root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self._objects = Objects(self._root, self._space, s3)
-        self._db = Catalog(self._root, self._space, self._objects.identity, database_url)
+        if (quota_bytes is not None and quota_bytes < 0) or (
+            retention_days is not None and retention_days < 1
+        ):
+            raise Invalid("Invalid quota or retention")
+        if hybrid and s3 is None:
+            raise Invalid("Hybrid storage requires a cloud destination")
+        self._hybrid = hybrid
+        self._s3 = s3
+        self._import_hosts = frozenset(host.lower() for host in import_hosts)
+        self._retention = retention_days
+        self._local = Objects(self._root, self._space, None)
+        self._objects = Objects(self._root, self._space, s3) if s3 else self._local
+        identity = self._objects.identity
+        if hybrid:
+            identity = self._local.identity + "+" + identity
+        self._db = Catalog(
+            self._root,
+            self._space,
+            identity,
+            database_url,
+            local_origin=self._local.identity if hybrid else None,
+            quota=quota_bytes,
+        )
         self._cache = Cache(self._root, self._space, cache_bytes) if s3 and cache_bytes else None
+        self._replicas = self._root / "replicas" / self._space
+        from .lifecycle import Lifecycle
+
+        self.lifecycle = Lifecycle(self)
+
+    def _provider(self, rec: Record) -> Objects:
+        return self._objects if rec.info.remote else self._local
 
     def close(self) -> None:
         self._db.engine.dispose()
@@ -99,6 +133,7 @@ class Storage:
             self._require(Permission.DELETE, Permission.READ)
         logical(path)
         policy = Compression(compression)
+        remote = self.cloud and not self._hybrid
         with tempfile.TemporaryFile(dir=self._root) as raw:
             digest, size = stage(io.BytesIO(source) if isinstance(source, bytes) else source, raw)
             key = uuid4().hex
@@ -106,15 +141,17 @@ class Storage:
                 self._destination(c, path, replace_sha256)
                 if self._db.find_blob(c, digest) is not None:
                     return self._link(c, path, digest, replace_sha256)
-                self._db.queue(c, key, 86400)
+                self._db.queue(c, key, 86400, remote)
             # Transfer outside the writer lock. A lost race leaves only a reclaimable object.
-            with encode(raw, size, policy, self._root) as (encoded, codec, length):
-                rec = Record(FileInfo(path, digest, size, length, codec, False), key)
-                self._objects.upload(rec, encoded)
+            with encode(raw, size, policy, self._root) as (encoded, codec, length, index):
+                rec = Record(FileInfo(path, digest, size, length, codec, False, remote=remote), key)
+                self._provider(rec).upload(rec, encoded)
             with self._db.transaction() as c:
                 self._destination(c, path, replace_sha256)
                 if self._db.find_blob(c, digest) is None:
                     self._db.dequeue(c, key)
+                    self._db.usage(c, size)
+                    store_index(c, self._space, key, index)
                     c.execute(
                         blobs.insert().values(
                             space=self._space,
@@ -123,6 +160,7 @@ class Storage:
                             size=size,
                             stored_size=length,
                             codec=codec.value,
+                            remote=remote,
                         )
                     )
                 return self._link(c, path, digest, replace_sha256)
@@ -137,16 +175,23 @@ class Storage:
 
     def _link(self, c: sa.Connection, path: str, digest: str, previous: str | None) -> FileInfo:
         if previous is not None:
-            old = self._db.lookup(c, path).info
+            current = self._db.lookup(c, path)
             if previous == digest:
-                return old
-            self._db.unlink(c, old)
+                return current.info
+            self._db.retain(c, current, False)
+            c.execute(
+                files.update().where(self._db.scoped, files.c.path == path).values(digest=digest)
+            )
+            return self._db.lookup(c, path).info
         return self._db.attach(c, path, digest).info
 
     def _stream(self, rec: Record) -> Iterator[bytes]:
-        if self._cache:
-            return self._cache.stream(rec, self._objects.stream)
-        return self._objects.stream(rec)
+        if rec.info.remote:
+            if (self._replicas / rec.key).is_file():
+                return self.lifecycle.local_stream(rec)
+            if self._cache:
+                return self._cache.stream(rec, self._objects.stream)
+        return self._provider(rec).stream(rec)
 
     def clear_cache(self) -> int:
         self._require(Permission.MANAGE)
@@ -173,7 +218,9 @@ class Storage:
             return rec.info, b"".join(self._stream(rec))
         if offset >= rec.info.size:
             return rec.info, b""
-        return rec.info, self._objects.part(rec, offset, min(length, rec.info.size - offset))
+        return rec.info, self._provider(rec).part(
+            rec, offset, min(length, rec.info.size - offset), self._db.engine, self._space
+        )
 
     def download(self, path: str, destination: Path) -> FileInfo:
         """Atomically publish a verified download at a host-selected, unused path."""
@@ -187,15 +234,16 @@ class Storage:
         return rec.info
 
     def signed_url(self, path: str, seconds: int = 300) -> str:
-        self._require(Permission.SHARE)
-        return self._objects.signed_url(self._record(path), seconds)
+        return self.lifecycle.share(path, seconds).url
 
     def copy(self, path: str, destination: str) -> FileInfo:
         self._require(Permission.READ, Permission.WRITE)
         with self._db.transaction() as c:
             src = self._db.lookup(c, path).info
             self._db.check_slot(c, destination)
-            return self._db.attach(c, destination, src.sha256, src.archived).info
+            return self._db.attach(
+                c, destination, src.sha256, src.archived, meta=metadata_json(src.metadata)
+            ).info
 
     def rename(self, path: str, destination: str) -> FileInfo:
         self._require(Permission.READ, Permission.WRITE, Permission.DELETE)
@@ -225,8 +273,8 @@ class Storage:
     def delete(self, path: str, *, expected_sha256: str) -> None:
         self._require(Permission.DELETE)
         with self._db.transaction() as c:
-            src = self._db.lookup(c, path).info
-            if src.sha256 != expected_sha256:
+            src = self._db.lookup(c, path)
+            if src.info.sha256 != expected_sha256:
                 raise Conflict("File changed before deletion")
             self._db.unlink(c, src)
 
@@ -238,17 +286,21 @@ class Storage:
         count = 0
         for _ in range(limit):
             with self._db.transaction() as c:
-                key = c.scalar(
-                    sa.select(garbage.c.key)
+                row = c.execute(
+                    sa.select(garbage)
                     .where(garbage.c.space == self._space, garbage.c.after <= int(time.time()))
                     .order_by(garbage.c.after)
                     .limit(1)
-                )
-                if key is None:
+                ).first()
+                if row is None:
                     break
-                self._objects.remove(key)
+                key = row.key
+                (self._objects if row.remote else self._local).remove(key)
+                (self._replicas / key).unlink(missing_ok=True)
                 if self._cache:
                     self._cache.evict(key)
+                c.execute(blocks.delete().where(blocks.c.space == self._space, blocks.c.key == key))
+                c.execute(shares.delete().where(shares.c.space == self._space, shares.c.id == key))
                 self._db.dequeue(c, key)
                 count += 1
         return count
