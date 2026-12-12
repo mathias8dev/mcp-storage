@@ -6,6 +6,7 @@ import tempfile
 import time
 from collections.abc import Iterable, Iterator
 from pathlib import Path
+from typing import IO
 from uuid import uuid4
 
 import sqlalchemy as sa
@@ -26,7 +27,7 @@ from .model import (
     metadata_json,
     namespace_name,
 )
-from .payload import MAX_RANGE, Objects, Reader, encode, stage, store_index
+from .payload import MAX_RANGE, Block, Objects, Reader, encode, stage, store_index
 from .schema import blocks, shares
 
 
@@ -222,29 +223,47 @@ class Storage:
                         raise QuotaExceeded("File exceeds available quota")
                 self._db.queue(c, key, 86400, remote)
             # Transfer outside the writer lock. A lost race leaves only a reclaimable object.
-            with encode(raw, size, policy, self._root) as (encoded, codec, length, index):
-                rec = Record(FileInfo(path, digest, size, length, codec, False, remote=remote), key)
-                self._provider(rec).upload(rec, encoded)
+            rec, index = self._upload(path, raw, digest, size, policy, remote, key)
             with self._db.transaction() as c:
                 self._destination(c, path, replace_sha256)
                 if transfer_id:
                     self.transfers._commit(c, transfer_id, path, digest, size)
-                if self._db.find_blob(c, digest) is None:
-                    self._db.dequeue(c, key)
-                    self._db.usage(c, size)
-                    store_index(c, self._space, key, index)
-                    c.execute(
-                        blobs.insert().values(
-                            space=self._space,
-                            digest=digest,
-                            key=key,
-                            size=size,
-                            stored_size=length,
-                            codec=codec.value,
-                            remote=remote,
-                        )
-                    )
+                self._publish_blob(c, rec, index)
                 return self._link(c, path, digest, replace_sha256)
+
+    def _upload(
+        self,
+        path: str,
+        raw: IO[bytes],
+        digest: str,
+        size: int,
+        policy: Compression,
+        remote: bool,
+        key: str,
+    ) -> tuple[Record, list[Block]]:
+        with encode(raw, size, policy, self._root) as (encoded, codec, length, index):
+            rec = Record(FileInfo(path, digest, size, length, codec, False, remote=remote), key)
+            self._provider(rec).upload(rec, encoded)
+        return rec, index
+
+    def _publish_blob(self, c: sa.Connection, rec: Record, index: list[Block]) -> None:
+        f = rec.info
+        if self._db.find_blob(c, f.sha256) is not None:
+            return
+        self._db.dequeue(c, rec.key)
+        self._db.usage(c, f.size)
+        store_index(c, self._space, rec.key, index)
+        c.execute(
+            blobs.insert().values(
+                space=self._space,
+                digest=f.sha256,
+                key=rec.key,
+                size=f.size,
+                stored_size=f.stored_size,
+                codec=f.codec.value,
+                remote=f.remote,
+            )
+        )
 
     def _destination(self, c: sa.Connection, path: str, previous: str | None) -> None:
         if previous is None:
