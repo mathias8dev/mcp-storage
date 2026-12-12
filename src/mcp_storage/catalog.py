@@ -257,13 +257,18 @@ class Catalog:
         return self.lookup(c, path)
 
     def usage(self, c: Connection, delta: int) -> None:
+        reserved = (
+            sa.select(sa.func.coalesce(sa.func.sum(v2.transfers.c.size), 0))
+            .where(v2.transfers.c.space == self.space, v2.transfers.c.state == "open")
+            .scalar_subquery()
+        )
         result = c.execute(
             policy.update()
             .where(
                 policy.c.space == self.space,
                 sa.or_(
                     policy.c.quota.is_(None),
-                    policy.c.used + delta <= policy.c.quota,
+                    policy.c.used + delta + reserved <= policy.c.quota,
                     sa.literal(delta) <= 0,
                 ),
             )

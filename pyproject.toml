@@ -11,6 +11,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+direct = ["botocore>=1.38,<2"]
 mcp = ["mcp>=1.28,<2"]
 postgres = ["psycopg[binary]>=3.2,<4"]
 

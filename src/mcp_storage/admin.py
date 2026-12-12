@@ -215,4 +215,10 @@ class Administration:
             cutoff = time.time_ns() - self.s._retention * 86400 * 10**9
             removed = self.s.versions._expire(cutoff, True, limit)
             old = self.s.versions._expire(cutoff, False, limit)
-        return {"trash": removed, "versions": old, "objects": self.s.collect(limit)}
+        expired = self.s.transfers._expire(limit)
+        return {
+            "trash": removed,
+            "versions": old,
+            "transfers": expired,
+            "objects": self.s.collect(limit),
+        }

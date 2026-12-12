@@ -21,6 +21,7 @@ from .model import (
     Invalid,
     Page,
     Permission,
+    QuotaExceeded,
     logical,
     metadata_json,
     namespace_name,
@@ -80,12 +81,14 @@ class Storage:
         from .admin import Administration
         from .directories import Directories
         from .lifecycle import Lifecycle
+        from .transfers import Transfers
         from .versions import Versions
 
         self.lifecycle = Lifecycle(self)
         self.versions = Versions(self)
         self.directories = Directories(self)
         self.admin = Administration(self)
+        self.transfers = Transfers(self)
 
     def _provider(self, rec: Record) -> Objects:
         return self._objects if rec.info.remote else self._local
@@ -188,6 +191,16 @@ class Storage:
         replace_sha256: str | None = None,
     ) -> FileInfo:
         """Create a file, or replace it atomically if its previous digest still matches."""
+        return self._save(path, source, compression, replace_sha256, None)
+
+    def _save(
+        self,
+        path: str,
+        source: bytes | Reader,
+        compression: Compression,
+        replace_sha256: str | None,
+        transfer_id: str | None,
+    ) -> FileInfo:
         self._require(Permission.WRITE)
         if replace_sha256 is not None:
             self._require(Permission.DELETE, Permission.READ)
@@ -200,7 +213,13 @@ class Storage:
             with self._db.transaction() as c:
                 self._destination(c, path, replace_sha256)
                 if self._db.find_blob(c, digest) is not None:
+                    if transfer_id:
+                        self.transfers._commit(c, transfer_id, path, digest, size)
                     return self._link(c, path, digest, replace_sha256)
+                if transfer_id is None:
+                    available = self.admin._quota(c).available_bytes
+                    if available is not None and size > available:
+                        raise QuotaExceeded("File exceeds available quota")
                 self._db.queue(c, key, 86400, remote)
             # Transfer outside the writer lock. A lost race leaves only a reclaimable object.
             with encode(raw, size, policy, self._root) as (encoded, codec, length, index):
@@ -208,6 +227,8 @@ class Storage:
                 self._provider(rec).upload(rec, encoded)
             with self._db.transaction() as c:
                 self._destination(c, path, replace_sha256)
+                if transfer_id:
+                    self.transfers._commit(c, transfer_id, path, digest, size)
                 if self._db.find_blob(c, digest) is None:
                     self._db.dequeue(c, key)
                     self._db.usage(c, size)
@@ -262,7 +283,7 @@ class Storage:
         return self._stream(self._record(path))
 
     def read(self, path: str, *, offset: int = 0, length: int = MAX_RANGE) -> bytes:
-        """Read a bounded slice. Partial reads cannot verify a whole-file digest."""
+        """Read a bounded slice. Verify touched frames or stream the legacy object."""
         return self.read_chunk(path, offset=offset, length=length)[1]
 
     def read_chunk(

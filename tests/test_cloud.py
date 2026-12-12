@@ -152,3 +152,30 @@ def test_hybrid_lifecycle_and_versioned_cleanup(factory, cloud, tmp_path, monkey
     assert store.collect() == 1
     result = client.list_object_versions(Bucket=provider.bucket)
     assert not result.get("Versions") and not result.get("DeleteMarkers")
+
+
+def test_direct_put(factory, cloud):
+    import hashlib
+
+    from mcp_storage import Conflict, Forbidden, Permission
+
+    data = os.urandom(8 * 1024**2 + 5)
+    store = factory(s3=cloud[0])
+    t = store.transfers
+    digest = hashlib.sha256(data).hexdigest()
+    with pytest.raises(Forbidden):
+        factory(s3=cloud[0], permissions=[Permission.WRITE]).transfers.prepare(
+            "p", len(data), digest, direct=True
+        )
+    a = t.prepare("p", len(data), digest, direct=True)
+    with pytest.raises(Conflict):
+        t.complete(a.id)
+    for i in [1, 0]:
+        put = t.sign_part(a.id, i)
+        assert "content-length" in parse_qs(urlparse(put.url).query)["X-Amz-SignedHeaders"][0]
+        part = data[a.part_size * i : a.part_size * (i + 1)]
+        assert len(part) == put.length
+        assert httpx.put(put.url, content=part).is_success
+    assert t.status(a.id).received == [0, 1]
+    assert t.complete(a.id).sha256 == digest
+    assert b"".join(store.iter_bytes("p")) == data
