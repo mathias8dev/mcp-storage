@@ -29,7 +29,7 @@ def test_resumable(factory):
     assert not store.exists("media")
     store.close()
     with pytest.raises(Missing):
-        factory(space="other").transfers.status(upload.id)
+        factory(space="other-" + upload.id).transfers.status(upload.id)
     s = factory()
     t = s.transfers
     assert t.status(upload.id).received == [2]

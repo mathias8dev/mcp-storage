@@ -30,17 +30,13 @@ store.close()
 
 The example creates persistent names. Run it in an empty directory or use [the disposable example](examples/local.py). A second create at an occupied path fails. For an intentional replacement, pass `replace_sha256=previous.sha256` to `save`.
 
-## Attach tools to an existing MCP
+## Attach tools to an MCP
 
-Install with the `[mcp]` extra for the official Python SDK 1.x. Add `postgres` to the extras if needed.
-
-```sh
-python -m pip install "mcp-storage[mcp] @ https://github.com/mathias8dev/mcp-storage/archive/refs/heads/main.zip"
-```
+Install the `mcp` extra for FastMCP 1.x. Add `postgres` for PostgreSQL and `direct` for signed uploads to a private S3-compatible bucket.
 
 ```python
 from mcp.server.fastmcp import FastMCP
-from mcp_storage import Permission, S3, Storage
+from mcp_storage import Permission, S3, Storage, StorageFeature
 from mcp_storage.tools import register_storage_tools
 
 app = FastMCP("Studio")
@@ -51,60 +47,84 @@ store = Storage(
     cache_bytes=256 * 1024**2,
     permissions={Permission.READ, Permission.WRITE},
 )
-register_storage_tools(app, store, prefix="assets_")
+register_storage_tools(
+    app,
+    store,
+    features={StorageFeature.FILES, StorageFeature.TRANSFERS},
+)
 ```
 
-The host starts its usual transport. It authenticates callers and selects the namespace and permissions. Every caller of this registration shares the same authority. Use a separate secured registration per trust boundary. Pass `meta=` to attach existing host security metadata. Use a unique prefix to avoid tool collisions.
+The host starts its usual transport. It authenticates callers and selects the namespace, permissions and optional security metadata via `meta=`. Each registration shares one authority. Use a separate secured registration per trust boundary. The SDK defaults to all permissions for trusted Python code. Pass the minimum needed in an MCP. The tool adapter uses worker threads and applies the same checks as SDK operations. Tools never select host paths, credentials, buckets, repositories or namespaces.
 
-| Tool | Required permissions | Behavior |
+**Upgrade to 0.2**. Names now start with `storage_` to avoid collisions. Pass `prefix=""` to keep bare names or supply a unique prefix. Omitting `features` enables the first nine file tools and, with cloud credentials, sharing and revocation. An explicit group set replaces this selection. Passing an empty set registers nothing. Back up the catalog and objects before upgrading. Stop older processes before opening a v1 catalog. The first open upgrades all namespaces in that database in one transaction. Running v1 writers against v2 is unsupported.
+
+### Tool catalog
+
+These 52 suffixes are available across eight groups. Registration intersects the selected groups with provider availability and permissions.
+
+| StorageFeature | Tool suffixes | Authority |
 | --- | --- | --- |
-| `list_files` | read | Browse immediate children, or search paths recursively. Pages contain at most 500 entries. |
-| `file_info` | read | Return digest, original and stored sizes, codec and archive flag. |
-| `download_file` | read | Return base64 bytes. Pass `next_offset` and `expected_sha256` for the next chunk. |
-| `save_file` | write | Create from base64. The decoded limit is 256 KiB. |
-| `copy_file` | read, write | Add an independent name for the same object. |
-| `rename_file` | read, write, delete | Move across logical directories. |
-| `archive_file`, `restore_file` | read, write | Change listing membership. Archived files remain readable by name. |
-| `delete_file` | delete | Require the current digest and remove one name. |
-| `share_file` | read, share | Sign a direct URL for an uncompressed cloud object. |
+| FILES | `list_files`, `file_info`, `download_file` | Read |
+| FILES | `save_file`, `copy_file`, `rename_file`, `archive_file`, `restore_file`, `delete_file` | Create needs write. Copy and archive changes also need read. Rename additionally needs delete. Permanent deletion needs delete and the digest. |
+| FILES | `read_text`, `exists`, `write_text`, `update_file`, `append_file`, `set_metadata`, `batch_operations` | Reading needs read. Creating text needs write. Metadata needs both. Replacing, appending and batches require both plus delete. |
+| DIRECTORIES | `create_directory`, `move_directory`, `copy_directory`, `delete_directory`, `tree`, `directory_size` | Create needs write, listing needs read, copy needs both. Move also needs delete. Recursive deletion needs read and delete. |
+| TRANSFERS | `prepare_upload`, `upload_part`, `transfer_status`, `complete_upload`, `abort_upload`, `sign_upload_part`, `import_url` | Write. Direct uploads also require share, a bucket and botocore. Imports require an explicit origin allowlist. |
+| SHARING | `share_file`, `export_file`, `revoke_share` | Cloud and share. Issuing links also requires read. |
+| VERSIONING | `trash_file`, `list_trash`, `restore_trash`, `empty_trash`, `list_versions`, `restore_version` | Delete to trash, read to list, both read and write to recover. Replacing a revision also needs delete. Emptying requires delete and manage. |
+| LIFECYCLE | `offload_file`, `hydrate_file`, `evict_file`, `compress_file` | Read and write for cloud placement. Recompression requires read and manage. |
+| ADMIN | `stats`, `get_quota`, `analyze_usage`, `find_duplicates`, `verify_integrity`, `cleanup`, `health` | Manage, plus read for statistics, breakdowns and verification. Retention pruning also needs delete. |
+| BACKUP | `backup`, `list_backups`, `restore_backup` | Read and manage. Recovery also needs write. Configure Restic in the host first. |
 
-The SDK defaults to all permissions. Give MCP hosts the narrowest set they need. The tools never accept a host filesystem destination, credentials, a bucket or a namespace. Administrative tasks stay in the SDK.
+### Files, revisions and directories
 
-## Store production files
+- Use relative, case-sensitive paths with slash separators. Ancestors are implicit. Use `store.directories.create` to retain an empty directory. Browse with `list_files` or `store.directories.tree`. Continue with the same filters and `next_cursor`. Search matches literal path substrings. Pages contain at most 500 entries.
+- Creating an occupied path fails. Updating or appending content requires the current digest and retains the prior revision. Rename carries history and metadata. Copy gives the new name its own history. `store.versions.restore_version` keeps the displaced revision. Metadata accepts up to 64 string attributes and 16 KiB of serialized JSON.
+- `archive_file` changes listing membership. Archived content remains readable. `trash_file` frees the logical name and retains recovery history. `delete_file` removes the name and its entire history permanently. Directory deletion checks the caller's expected file count and trashes the files. A batch can apply up to 100 digest-checked copy, rename, trash, archive or restore changes in one transaction.
+- Deduplication uses the SHA-256 of original bytes within a namespace. A second save reuses the existing encoding. `Compression.AUTO` samples 64 KiB before trying Zstandard. `FAST` tries Zstandard level 3, `ARCHIVE` tries XZ level 6 and `NONE` requests raw bytes. The SDK keeps raw bytes if compression would expand them. `store.lifecycle.compress` rewrites the shared representation for every reference while preserving the original digest.
 
-- Pass an open binary file to `save` for large outputs. Calls are synchronous. MCP tools run the SDK in worker threads.
-- Use `iter_bytes(path)` for a stream. Verify the whole-file hash by consuming it to completion. Use `download(path, Path(...))` to publish a verified file at a previously unused local path.
-- `read(path, offset=0, length=...)` returns at most 8 MiB. `read_chunk` also returns metadata and accepts an expected digest. Partial reads cannot verify a whole-file digest. Compressed ranges decode from the beginning.
-- Paths are relative, case-sensitive, slash-separated names. Directories are implicit. Use `next_cursor` with the same listing filters. Recursive search matches literal substrings.
-- The first stored representation of a SHA-256 digest wins within each namespace. `Compression.AUTO` samples 64 KiB and attempts Zstandard when worthwhile. `FAST` tries Zstandard level 3 and `ARCHIVE` tries XZ level 6. Both keep raw bytes if compression would expand them. `NONE` requests raw bytes.
-- For direct media delivery, use `Compression.NONE` from the first save. Only raw cloud objects support `signed_url(path, seconds=300)`. A link grants access to the underlying bytes for up to one hour, even if a name changes. Treat it as a bearer credential. A signed transfer bypasses SDK verification.
-- Archiving a name is a catalog change. Choosing an archive codec at ingestion and taking a backup are separate operations.
+### Transfers and sharing
+
+Pass an open binary file to `store.save` for large application outputs. To download to a host-selected unused path, call `store.download(path, destination)`. Consume `iter_bytes` to completion for whole-object verification. SDK ranges are capped at 8 MiB. New objects use independently hashed 1 MiB frames, including compressed ranges. Reading a range from a v1 object requires full verification until re-encoded.
+
+Inline MCP writes and download chunks allow 256 KiB of decoded data. Send base64 for binary input. On download, continue with `next_offset` and the first response's `file.sha256` as `expected_sha256`.
+
+1. For a larger upload, call `storage_prepare_upload` with `path`, original `size` and lowercase `sha256`. Keep the returned `id` and `part_size`. The reservation lasts 24 hours. The name is checked again on completion.
+2. Submit zero-based parts with `storage_upload_part` using `upload_id`, `position` and `data_base64`. Identical repeats are safe. Alternatively prepare with `direct=true` and call `storage_sign_upload_part` for each position. PUT the original part bytes to the returned URL with the exact returned Content-Length. URLs last at most 15 minutes. Keep them private.
+3. After a restart, inspect `storage_transfer_status` by position. Complete with `storage_complete_upload` or cancel with `storage_abort_upload`. Completion reads all parts, verifies the original size and digest, stages the canonical object and commits the name with the final state. A failed verification publishes nothing. Abort and expiry release reservations through cancellation or cleanup. Outstanding PUTs can still write temporary data until their signatures expire.
+4. Inline parts occupy catalog space until closed. Direct parts use separate temporary bucket objects. Both need local scratch space during finalization. Plan for the raw file and a possible encoded copy. Signing avoids relaying the request body through MCP. Completion still reads the staged data and verifies the final object, which can incur transfer costs.
+
+URL imports are disabled by default. Set `import_hosts=("files.example.org",)` in trusted Python code to permit exact HTTPS hosts. Supply the expected size and SHA-256. The importer pins a public address, verifies TLS and rejects redirects.
+
+`store.lifecycle.share(path, seconds=300)` materializes an independent verified original in the private bucket, including for XZ or Zstandard. Treat its signed URL as a bearer credential. A link lasts 1–3600 seconds. `export_file` also checks an expected digest and returns metadata. Save the `share_id` for immediate revocation via `store.lifecycle.revoke`. Previously downloaded bytes cannot be recalled. Deleting or trashing the file queues associated links for the next cleanup. The Python shortcut `signed_url` returns just the URL.
 
 ## Configure storage
 
-Local mode stores the catalog and objects under a private persistent root. Set all five [B2 settings](.env.example) in the host environment to use Backblaze's S3-compatible API. Supply the HTTPS S3 origin without a bucket or path. The default `S3.from_env()` returns `None` if all fields are empty. Partial settings fail at startup. Pass a custom prefix for existing environment names. The SDK never loads a dotenv file implicitly.
+Local mode stores the catalog and objects under a persistent private root. Set all five [B2 settings](.env.example) in the host environment to use Backblaze's S3-compatible API. Supply the HTTPS S3 origin without a bucket or path. `S3.from_env()` returns `None` if all fields are empty. Incomplete settings fail at startup. The SDK never loads a dotenv file implicitly.
 
-Use a dedicated bucket or provider-enforced prefix and scoped credentials for each application. A logical namespace alone cannot restrict someone with direct bucket access. Objects live under the namespace with opaque random keys. Keep the **catalog persistent even in cloud mode**. Losing it loses the mapping between names and objects. Switching providers does not migrate existing data.
+Use a dedicated bucket or provider-enforced prefix and scoped credentials for each application. Permit reading, writing and removing SDK objects including specific versions. Use opaque SDK keys exclusively. Keep the **catalog persistent even in cloud mode**. Losing it loses the mapping between names and objects.
 
-SQLite is the default for a single persistent host. For replicas install `[postgres]`, supply `database_url` with a PostgreSQL connection URL, and share the same namespace and cloud configuration. The role needs permission to create the catalog tables. Use an isolated database per trust boundary. Each replica can have its own staging and cache directory. Version 1 creates its tables on first open.
+- With S3 configured, new unique objects go to the bucket by default. With `hybrid=True`, they start locally. A local catalog can opt into hybrid storage using the same persistent root and a fixed cloud destination. A provider change never silently moves existing data.
+- `store.lifecycle.offload` verifies a remote copy before releasing local content for that digest. `hydrate` pins a verified local original for full and range reads. `evict` verifies the authoritative remote bytes before releasing the replica and its cache entry. Pins are host-local and outside the LRU limit.
+- SQLite suits a single persistent host. For independent replicas, use the same PostgreSQL `database_url`, namespace and cloud configuration. The database role must be able to create and migrate the tables. Local or hybrid primary objects require a shared persistent filesystem. Pin and cache cleanup is local to the host performing it.
 
 ### Capacity and recovery
 
-1. Allow space for the raw upload plus a temporary encoded copy. Each new object is read back and verified before publication. Duplicate names are rejected and conflicting writers cannot overwrite each other silently.
-2. Optional `cache_bytes` bounds verified original payloads in a disposable local LRU cache. The default is zero. Partial reads and files above 512 MiB or quota bypass the cache. SQLite overhead and temporary files are additional. Use `clear_cache()` for local eviction.
-3. Run `collect(limit=100)` periodically from a trusted host job with the manage permission. It reclaims unreferenced objects after one hour and abandoned uploads after 24 hours. Failed deletes remain queued. Keep uploads below that deadline and schedule collection away from very long reads. Configure version retention and incomplete multipart cleanup at the provider.
-4. Keep a separate, encrypted Restic repository. Install the Restic CLI, initialize a repository and supply its settings through the operator environment. Use an absolute local repository path or remote URL and keep passwords outside the data root. No scheduler or repository is created automatically.
+1. Set `quota_bytes` at initialization or change it with `store.admin.set_quota`. The persisted quota covers retained unique originals, including history and trash, plus open reservations. Staging, database overhead, pinned copies, sharing exports, physical versions awaiting collection and caches can consume additional space. `store.admin.stats()` separates logical bytes from retained objects, replicas, exports and queued cleanup.
+2. Set `cache_bytes` for a disposable local LRU cache. The default is zero. Partial reads and files above 512 MiB or the cache budget bypass this cache. Use `clear_cache()` for local eviction.
+3. Run `store.admin.cleanup()` periodically, or wrap the host's run loop in `with store.admin.periodic_cleanup(interval_seconds=300):`. The context starts a worker and stops it on exit. Each pass collects bounded batches. Unreferenced objects have a one-hour grace period, abandoned stages expire after 24 hours and expired shares are collected separately. Failed deletes stay queued. Schedule long transfers and reads within those windows. Configure incomplete multipart cleanup and account for provider-side version retention.
+4. Versions and trash are retained indefinitely unless explicitly purged or `retention_days` is set. Age-based pruning requires delete and manage. The SDK does not start background work by itself.
+5. For independent encrypted backups, install Restic, initialize a separate repository and configure it through the operator environment. Use an absolute local path or remote URL and keep passwords outside the data root. Schedule snapshots separately from garbage collection.
 
 ```python
-from mcp_storage.backup import snapshot, restore_snapshot
+from mcp_storage.backup import snapshot, list_snapshots, restore_snapshot
 
 snapshot_id = snapshot(store)
-# Use an offline destination with the same namespace and a new catalog.
+print(list_snapshots(store))
 recovered = Storage("./recovered", namespace="studio")
 restore_snapshot(recovered, snapshot_id)
 ```
 
-Snapshots stage one verified original per digest plus a manifest under the root. Budget scratch space accordingly. Restore only from a trusted repository into an empty or partially restored destination with writers stopped. Recovery validates payloads, rejects conflicting names and can be retried after interruption. It commits per file, leaves unrelated names alone and preserves archive membership. Use Restic for retention and repository integrity checks.
+Snapshots stage one verified original per digest plus the namespace's live names, archive flags, metadata, explicit folders, trash and version history. Budget scratch space accordingly. Restore only from a trusted repository, with writers stopped, into an empty namespace with the same name. The catalog is published in one transaction. Repeating an identical recovery is safe. Divergent destinations are rejected. V1 snapshots retain their original file and archive information. Configure quotas, storage placement, credentials and transient links separately. Use Restic for snapshot retention and repository integrity checks.
 
 ## Development
 
