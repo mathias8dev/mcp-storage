@@ -176,3 +176,16 @@ def test_concurrent_names(factory):
         assert [x for x in results if x] == [stores[0].stat("one").sha256]
         copies = list(pool.map(lambda i: stores[i].save(str(i), b"same"), range(4)))
         assert len({c.sha256 for c in copies}) == 1
+
+
+def test_directory_prefix_is_literal_and_case_sensitive(factory):
+    store = factory()
+    for path in ["a0", "a.", "A/x", "a%/x", "a_/x", "a/é/子", "a/é0", "ab/deep"]:
+        store.save(path, b"content")
+    page = store.list_files("a")
+    assert page.directories == ["a/é"]
+    assert [f.path for f in page.files] == ["a/é0"]
+    for directory in ["a%", "a_", "A", "a/é"]:
+        with pytest.raises(Conflict):
+            store.save(directory, b"more")
+    store.save("a1", b"new")

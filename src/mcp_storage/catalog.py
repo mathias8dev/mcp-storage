@@ -95,6 +95,12 @@ class Catalog:
                 c.exec_driver_sql("PRAGMA foreign_keys=ON")
                 c.exec_driver_sql("BEGIN IMMEDIATE")
             schema.create_all(c)
+            if self.pg:
+                # The database may use a language-aware default collation. Directory
+                # boundaries always use byte order, including for existing v1 catalogs.
+                c.exec_driver_sql(
+                    'CREATE INDEX IF NOT EXISTS mcs_path_bytes ON mcs_files (space, path COLLATE "C")'
+                )
             row = c.execute(sa.select(spaces).where(spaces.c.space == space)).first()
             if row is None:
                 c.execute(spaces.insert().values(space=space, backend=backend, version=1))
@@ -125,15 +131,20 @@ class Catalog:
             raise Missing("No such file")
         return record(row)
 
+    def _below(self, directory: str) -> sa.ColumnElement[bool]:
+        # In binary order the byte after '/' is '0'. This half-open range
+        # also matches names containing literal SQL wildcards.
+        name = files.c.path.collate("C") if self.pg else files.c.path
+        return sa.and_(name >= directory + "/", name < directory + "0")
+
     def check_slot(self, c: Connection, path: str) -> None:
         logical(path)
         parts = path.split("/")
         ancestors = ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
-        taken = sa.or_(
-            files.c.path.in_(ancestors),
-            sa.func.substr(files.c.path, 1, len(path) + 1) == path + "/",
-        )
-        if c.scalar(sa.select(files.c.path).where(self.scoped, taken).limit(1)) is not None:
+        # Independent EXISTS predicates let SQLite seek both keys instead of scanning a space.
+        ancestor = sa.exists().where(self.scoped, files.c.path.in_(ancestors))
+        descendant = sa.exists().where(self.scoped, self._below(path))
+        if c.scalar(sa.select(sa.or_(ancestor, descendant))):
             raise Conflict("Path or parent is occupied")
 
     def find_blob(self, c: Connection, digest: str) -> RowMapping | None:
@@ -176,7 +187,7 @@ class Catalog:
         p = files.c.path
         filters = [self.scoped, files.c.archived == archived]
         if prefix:
-            filters.append(sa.func.substr(p, 1, len(prefix)) == prefix)
+            filters.append(self._below(directory))
         if query is not None:
             if not query or len(query) > 256 or "\0" in query:
                 raise Invalid("Expected a non-empty search up to 256 characters")
