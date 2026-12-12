@@ -181,9 +181,12 @@ class Objects:
         out = bytearray()
         if not rows:
             # v1 objects have no trusted block index. Consume the full verified stream.
-            for pos, chunk in enumerate(self.stream(rec)):
-                if first <= pos <= last:
-                    out.extend(chunk)
+            start = first * BLOCK
+            pos = 0
+            for chunk in self.stream(rec):
+                if pos < offset + length and pos + len(chunk) > start:
+                    out.extend(chunk[max(0, start - pos) : offset + length - pos])
+                pos += len(chunk)
         else:
             if len(rows) != last - first + 1:
                 raise IntegrityError("Incomplete block index")

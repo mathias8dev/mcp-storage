@@ -102,3 +102,57 @@ def test_reencode_permissions_and_retention(factory, monkeypatch):
     monkeypatch.setattr(time, "time_ns", lambda: later)
     assert s.admin.cleanup()["trash"] == 1
     assert s.stat("alias").sha256 == a.sha256
+
+
+def test_periodic_cleanup_recovers_and_hides_provider_details(factory, monkeypatch, caplog):
+    import threading
+
+    from mcp_storage import Forbidden, Permission
+
+    limited = factory(permissions=[Permission.READ])
+    with pytest.raises(Forbidden), limited.admin.periodic_cleanup():
+        pass
+    s = factory()
+    completed = threading.Event()
+    calls = []
+
+    def attempt(limit):
+        calls.append(limit)
+        if len(calls) == 1:
+            raise OSError("private-connection-string")
+        completed.set()
+        return {}
+
+    monkeypatch.setattr(s.admin, "cleanup", attempt)
+    with s.admin.periodic_cleanup(1, 23):
+        assert completed.wait(5)
+    assert calls == [23, 23]
+    assert "private-connection-string" not in caplog.text
+    assert "will retry" in caplog.text
+
+
+def test_cleanup_one_provider_error_does_not_block_other_objects(factory, monkeypatch):
+    import time
+
+    from mcp_storage.payload import Objects
+
+    store = factory()
+    for path in ["a", "b"]:
+        item = store.save(path, path.encode())
+        store.delete(path, expected_sha256=item.sha256)
+    later = time.time() + 3700
+    monkeypatch.setattr(time, "time", lambda: later)
+    remove = Objects.remove
+    attempts = []
+
+    def fail_one(self, key):
+        attempts.append(key)
+        if len(attempts) == 1:
+            raise OSError("temporarily unavailable")
+        remove(self, key)
+
+    monkeypatch.setattr(Objects, "remove", fail_one)
+    with pytest.raises(OSError):
+        store.collect()
+    assert len(attempts) == 2
+    assert store.collect() == 1

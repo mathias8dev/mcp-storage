@@ -318,6 +318,10 @@ class Storage:
             return rec.info, b"".join(self._stream(rec))
         if offset >= rec.info.size:
             return rec.info, b""
+        if rec.info.remote and (self._replicas / rec.key).is_file():
+            with self.lifecycle.verified_replica(rec) as replica:
+                replica.seek(offset)
+                return rec.info, replica.read(length)
         return rec.info, self._provider(rec).part(
             rec, offset, min(length, rec.info.size - offset), self._db.engine, self._space
         )
@@ -387,24 +391,37 @@ class Storage:
         self._require(Permission.MANAGE)
         if not 1 <= limit <= 500:
             raise Invalid("Batch size must be 1–500")
+        due = sa.and_(garbage.c.space == self._space, garbage.c.after <= int(time.time()))
+        with self._db.engine.connect() as c:
+            keys = list(
+                c.scalars(
+                    sa.select(garbage.c.key).where(due).order_by(garbage.c.after).limit(limit)
+                )
+            )
         count = 0
-        for _ in range(limit):
-            with self._db.transaction() as c:
-                row = c.execute(
-                    sa.select(garbage)
-                    .where(garbage.c.space == self._space, garbage.c.after <= int(time.time()))
-                    .order_by(garbage.c.after)
-                    .limit(1)
-                ).first()
-                if row is None:
-                    break
-                key = row.key
-                (self._objects if row.remote else self._local).remove(key)
-                (self._replicas / key).unlink(missing_ok=True)
-                if self._cache:
-                    self._cache.evict(key)
-                c.execute(blocks.delete().where(blocks.c.space == self._space, blocks.c.key == key))
-                c.execute(shares.delete().where(shares.c.space == self._space, shares.c.id == key))
-                self._db.dequeue(c, key)
+        failure = None
+        for key in keys:
+            try:
+                with self._db.transaction() as c:
+                    row = c.execute(sa.select(garbage).where(due, garbage.c.key == key)).first()
+                    if row is None:
+                        continue
+                    (self._objects if row.remote else self._local).remove(key)
+                    (self._replicas / key).unlink(missing_ok=True)
+                    if self._cache:
+                        self._cache.evict(key)
+                    c.execute(
+                        blocks.delete().where(blocks.c.space == self._space, blocks.c.key == key)
+                    )
+                    c.execute(
+                        shares.delete().where(shares.c.space == self._space, shares.c.id == key)
+                    )
+                    self._db.dequeue(c, key)
                 count += 1
+            except Exception as exc:
+                # A locked object should not block other due keys in this pass.
+                if failure is None:
+                    failure = exc
+        if failure is not None:
+            raise failure
         return count

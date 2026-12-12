@@ -5,9 +5,10 @@ import os
 import tempfile
 import time
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, BinaryIO
 from uuid import uuid4
 
 import sqlalchemy as sa
@@ -50,11 +51,16 @@ class Lifecycle:
     def _local_path(self, rec: Record) -> Path:
         return self.s._replicas / rec.key
 
-    def local_stream(self, rec: Record) -> Iterator[bytes]:
+    @contextmanager
+    def verified_replica(self, rec: Record) -> Iterator[BinaryIO]:
         with self._local_path(rec).open("rb") as src:
             if hashlib.file_digest(src, "sha256").hexdigest() != rec.info.sha256:
                 raise IntegrityError("Corrupt hydrated copy, evict it and retry")
             src.seek(0)
+            yield src
+
+    def local_stream(self, rec: Record) -> Iterator[bytes]:
+        with self.verified_replica(rec) as src:
             yield from consume(src)
 
     def hydrate(self, path: str) -> FileInfo:

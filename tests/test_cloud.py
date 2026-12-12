@@ -134,6 +134,9 @@ def test_hybrid_lifecycle_and_versioned_cleanup(factory, cloud, tmp_path, monkey
     store.lifecycle.hydrate("audio")
     pinned = next((tmp_path / "replicas").glob("*/*"))
     assert pinned.read_bytes() == data
+    with monkeypatch.context() as m:
+        m.setattr(Objects, "part", fail)
+        assert store.read("audio", offset=3, length=11) == data[3:14]
     assert b"".join(store.iter_bytes("audio")) == data
     store.lifecycle.evict("audio")
     assert not pinned.exists()

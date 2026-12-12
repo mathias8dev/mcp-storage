@@ -1,6 +1,10 @@
 """Namespace accounting and bounded, operator-controlled maintenance."""
 
+import logging
+import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -204,6 +208,37 @@ class Administration:
         self.quota()
         self.s._objects.op.exists("health-probe")
         return {"catalog": True, "provider": True, "cloud": self.s.cloud}
+
+    @contextmanager
+    def periodic_cleanup(self, interval_seconds: int = 300, limit: int = 100) -> Iterator[None]:
+        """Run one bounded pass at startup and after each interval until the host exits."""
+        self.s._require(Permission.MANAGE)
+        if self.s._retention is not None:
+            self.s._require(Permission.DELETE)
+        page_size(limit)
+        if not 1 <= interval_seconds <= 86400:
+            raise Invalid("Cleanup interval must be 1–86400 seconds")
+        stop = threading.Event()
+
+        def run() -> None:
+            logger = logging.getLogger(__name__)
+            while not stop.is_set():
+                try:
+                    result = self.cleanup(limit)
+                    if any(result.values()):
+                        logger.info("Storage cleanup completed %s", result)
+                except Exception as exc:
+                    # A provider exception may include a URL or credentials.
+                    logger.error("Storage cleanup failed (%s), will retry", type(exc).__name__)
+                stop.wait(interval_seconds)
+
+        worker = threading.Thread(name="mcp-storage-cleanup", target=run, daemon=True)
+        worker.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            worker.join()
 
     def cleanup(self, limit: int = 100) -> dict[str, int]:
         """Collect expired resources. Age-based trash and history pruning must be configured."""
