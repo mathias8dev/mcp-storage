@@ -57,7 +57,7 @@ def test_multipart_download_range_and_signature(factory, cloud):
         host = FastMCP("cloud")
         register_storage_tools(host, store)
         async with create_connected_server_and_client_session(host) as client:
-            shared = await client.call_tool("share_file", {"path": "movie", "seconds": 60})
+            shared = await client.call_tool("storage_share_file", {"path": "movie", "seconds": 60})
             assert not shared.isError
             assert parse_qs(urlparse(shared.structuredContent["url"]).query)["X-Amz-Expires"] == [
                 "60"
@@ -179,3 +179,95 @@ def test_direct_put(factory, cloud):
     assert t.status(a.id).received == [0, 1]
     assert t.complete(a.id).sha256 == digest
     assert b"".join(store.iter_bytes("p")) == data
+
+
+def test_complete_tool_catalog_and_export(factory, cloud):
+    import asyncio
+
+    from mcp.server.fastmcp import FastMCP
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    from mcp_storage import StorageFeature
+    from mcp_storage.tools import register_storage_tools
+
+    app = FastMCP("full")
+    s = factory(s3=cloud[0], import_hosts=("files.example.org",))
+    register_storage_tools(app, s, features=StorageFeature)
+    names = [
+        "list_files",
+        "file_info",
+        "save_file",
+        "download_file",
+        "copy_file",
+        "rename_file",
+        "archive_file",
+        "restore_file",
+        "delete_file",
+        "update_file",
+        "append_file",
+        "read_text",
+        "write_text",
+        "exists",
+        "set_metadata",
+        "batch_operations",
+        "create_directory",
+        "move_directory",
+        "copy_directory",
+        "delete_directory",
+        "tree",
+        "directory_size",
+        "prepare_upload",
+        "upload_part",
+        "sign_upload_part",
+        "complete_upload",
+        "abort_upload",
+        "transfer_status",
+        "import_url",
+        "export_file",
+        "share_file",
+        "revoke_share",
+        "trash_file",
+        "list_trash",
+        "restore_trash",
+        "empty_trash",
+        "list_versions",
+        "restore_version",
+        "offload_file",
+        "hydrate_file",
+        "evict_file",
+        "compress_file",
+        "stats",
+        "get_quota",
+        "analyze_usage",
+        "find_duplicates",
+        "verify_integrity",
+        "cleanup",
+        "backup",
+        "list_backups",
+        "restore_backup",
+        "health",
+    ]
+    content = b"test" * 10000
+    f = s.save("media", content, compression=Compression.ARCHIVE)
+
+    async def scenario():
+        async with create_connected_server_and_client_session(app) as client:
+            tools = {t.name: t for t in (await client.list_tools()).tools}
+            assert set(tools) == {"storage_" + n for n in names}
+            assert tools["storage_import_url"].annotations.openWorldHint
+            assert (
+                await client.call_tool(
+                    "storage_export_file", dict(path="media", expected_sha256="stale")
+                )
+            ).isError
+            result = await client.call_tool(
+                "storage_export_file", dict(path="media", expected_sha256=f.sha256)
+            )
+            link = result.structuredContent["download"]
+            assert httpx.get(link["url"]).content == content
+            assert not (
+                await client.call_tool("storage_revoke_share", dict(share_id=link["share_id"]))
+            ).isError
+            assert httpx.get(link["url"]).status_code == 404
+
+    asyncio.run(scenario())

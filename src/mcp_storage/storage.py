@@ -337,6 +337,7 @@ class Storage:
         return self.lifecycle.share(path, seconds).url
 
     def copy(self, path: str, destination: str) -> FileInfo:
+        """Copy to an unused name without duplicating payload bytes."""
         self._require(Permission.READ, Permission.WRITE)
         with self._db.transaction() as c:
             src = self._db.lookup(c, path).info
@@ -346,6 +347,7 @@ class Storage:
             ).info
 
     def rename(self, path: str, destination: str) -> FileInfo:
+        """Move a name with its history to an unused path."""
         self._require(Permission.READ, Permission.WRITE, Permission.DELETE)
         with self._db.transaction() as c:
             self._db.lookup(c, path)
@@ -356,9 +358,11 @@ class Storage:
             return self._db.lookup(c, destination).info
 
     def archive(self, path: str) -> FileInfo:
+        """Hide this name from the active listing. Its physical location stays unchanged."""
         return self._set_archived(path, True)
 
     def restore(self, path: str) -> FileInfo:
+        """Return an archived file to the active listing."""
         return self._set_archived(path, False)
 
     def _set_archived(self, path: str, value: bool) -> FileInfo:

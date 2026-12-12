@@ -1,5 +1,6 @@
 """Independent, namespace-scoped storage for Python applications."""
 
+from .directories import Change, Operation
 from .model import (
     S3,
     Codec,
@@ -12,12 +13,18 @@ from .model import (
     Missing,
     Page,
     Permission,
+    QuotaExceeded,
     StorageError,
+    StorageFeature,
 )
 from .storage import Storage
 
 __all__ = [
     "Storage",
+    "Change",
+    "Operation",
+    "QuotaExceeded",
+    "StorageFeature",
     "Codec",
     "Compression",
     "Conflict",

@@ -3,9 +3,10 @@
 import base64
 import binascii
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from functools import partial
+from functools import partial, wraps
+from importlib.util import find_spec
 from typing import Any
 
 import anyio
@@ -13,7 +14,15 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
-from .model import Compression, FileInfo, Invalid, Page, Permission, StorageError
+from .backup import Snapshots, list_snapshots, restore_snapshot, snapshot
+from .model import (
+    Compression,
+    FileInfo,
+    Invalid,
+    Permission,
+    StorageError,
+)
+from .model import StorageFeature as Feature
 from .storage import Storage
 
 INLINE_LIMIT = 256 * 1024
@@ -26,120 +35,221 @@ class Download:
     next_offset: int | None
 
 
-async def _run[T](call: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+def _decode(data_base64: str) -> bytes:
+    if len(data_base64) > 4 * ((INLINE_LIMIT + 2) // 3):
+        raise Invalid("Part exceeds the inline limit")
     try:
-        return await anyio.to_thread.run_sync(partial(call, *args, **kwargs))
-    except StorageError as exc:
-        raise ToolError(str(exc)) from None
-    except Exception:
-        # Provider exceptions may contain a request URL or a database connection string.
-        raise ToolError("Storage operation failed") from None
+        data = base64.b64decode(data_base64, validate=True)
+    except (binascii.Error, ValueError):
+        raise Invalid("Invalid base64") from None
+    if len(data) > INLINE_LIMIT:
+        raise Invalid("Part exceeds the inline limit")
+    return data
 
 
 def register_storage_tools(
-    server: FastMCP, storage: Storage, *, prefix: str = "", meta: dict[str, Any] | None = None
+    server: FastMCP,
+    storage: Storage,
+    *,
+    prefix: str = "storage_",
+    meta: dict[str, Any] | None = None,
+    features: Iterable[Feature] | None = None,
 ) -> None:
-    """Register tools for one trusted application scope on an existing FastMCP server."""
+    """Expose the compact default set or selected groups, always subject to SDK permissions."""
     if not re.fullmatch(r"[a-zA-Z0-9_-]{0,40}", prefix):
         raise Invalid("Invalid tool prefix")
+    enabled = None if features is None else frozenset(Feature(f) for f in features)
 
-    async def list_files(
-        directory: str = "",
-        search: str | None = None,
-        archived: bool = False,
-        cursor: str | None = None,
-        limit: int = 50,
-    ) -> Page:
-        """Browse a directory or recursively search paths. Pass next_cursor for more."""
-        return await _run(
-            storage.list_files,
-            directory,
-            search=search,
-            archived=archived,
-            cursor=cursor,
-            limit=limit,
+    def add(
+        group: Feature,
+        name: str,
+        fn: Callable[..., Any],
+        *required: Permission,
+        core: bool = False,
+        read: bool = False,
+        destructive: bool = False,
+        external: bool = False,
+    ) -> None:
+        if not (core if enabled is None else group in enabled) or not storage.allows(*required):
+            return
+
+        @wraps(fn)
+        async def handler(**kwargs: Any) -> Any:
+            try:
+                return await anyio.to_thread.run_sync(partial(fn, **kwargs))
+            except StorageError as exc:
+                raise ToolError(str(exc)) from None
+            except Exception:
+                # Provider failures can carry signed URLs or connection strings.
+                raise ToolError("Storage operation failed") from None
+
+        server.add_tool(
+            handler,
+            name=prefix + name,
+            structured_output=True,
+            meta=meta,
+            annotations=ToolAnnotations(
+                readOnlyHint=read, destructiveHint=destructive, openWorldHint=external
+            ),
         )
 
-    async def file_info(path: str) -> FileInfo:
-        """Inspect a logical file and obtain its SHA-256 digest."""
-        return await _run(storage.stat, path)
+    def file_info(path: str) -> FileInfo:
+        """Inspect a file and obtain its current SHA-256 digest."""
+        return storage.stat(path)
 
-    async def save_file(
+    def save_file(
         path: str, data_base64: str, compression: Compression = Compression.AUTO
     ) -> FileInfo:
-        """Create a file from up to 256 KiB of base64-encoded bytes. Never overwrites."""
-        if len(data_base64) > 4 * ((INLINE_LIMIT + 2) // 3):
-            raise ToolError("File exceeds the inline limit")
-        try:
-            data = base64.b64decode(data_base64, validate=True)
-        except (binascii.Error, ValueError):
-            raise ToolError("Invalid base64") from None
-        if len(data) > INLINE_LIMIT:
-            raise ToolError("File exceeds the inline limit")
-        return await _run(storage.save, path, data, compression=compression)
+        """Create a file up to 256 KiB. Use prepare_upload for larger files."""
+        return storage.save(path, _decode(data_base64), compression=compression)
 
-    async def download_file(
+    def update_file(
+        path: str,
+        data_base64: str,
+        expected_sha256: str,
+        compression: Compression = Compression.AUTO,
+    ) -> FileInfo:
+        """Replace active content up to 256 KiB and keep the previous revision."""
+        return storage.save(
+            path, _decode(data_base64), compression=compression, replace_sha256=expected_sha256
+        )
+
+    def append_file(path: str, data_base64: str, expected_sha256: str) -> FileInfo:
+        """Append up to 256 KiB to the specified revision."""
+        return storage.append(path, _decode(data_base64), expected_sha256)
+
+    def download_file(
         path: str, offset: int = 0, length: int = 65536, expected_sha256: str | None = None
     ) -> Download:
         """Read up to 256 KiB. Continue with next_offset and the first response's file.sha256."""
         if not 1 <= length <= INLINE_LIMIT:
-            raise ToolError("Chunk must contain 1–262144 bytes")
+            raise Invalid("Chunk must contain 1–262144 bytes")
         if offset and not expected_sha256:
-            raise ToolError("Pass expected_sha256 for subsequent chunks")
-        info, data = await _run(
-            storage.read_chunk, path, offset=offset, length=length, expected_sha256=expected_sha256
+            raise Invalid("Pass expected_sha256 for subsequent chunks")
+        info, data = storage.read_chunk(
+            path, offset=offset, length=length, expected_sha256=expected_sha256
         )
         end = offset + len(data)
         return Download(
             info, base64.b64encode(data).decode("ascii"), end if end < info.size else None
         )
 
-    async def copy_file(path: str, destination: str) -> FileInfo:
-        """Copy a logical file to an unused path without duplicating its bytes."""
-        return await _run(storage.copy, path, destination)
-
-    async def rename_file(path: str, destination: str) -> FileInfo:
-        """Move a file to an unused logical path, including across directories."""
-        return await _run(storage.rename, path, destination)
-
-    async def archive_file(path: str) -> FileInfo:
-        """Move a name to the archive view. Its bytes and digest stay unchanged."""
-        return await _run(storage.archive, path)
-
-    async def restore_file(path: str) -> FileInfo:
-        """Return an archived file to the active listing."""
-        return await _run(storage.restore, path)
-
-    async def delete_file(path: str, expected_sha256: str) -> dict[str, bool]:
-        """Remove one file only if its current digest matches. Obtain it via file_info."""
-        await _run(storage.delete, path, expected_sha256=expected_sha256)
+    def delete_file(path: str, expected_sha256: str) -> dict[str, bool]:
+        """Permanently remove this name and its history if its digest matches. Prefer trash_file for recovery."""
+        storage.delete(path, expected_sha256=expected_sha256)
         return {"deleted": True}
 
-    async def share_file(path: str, seconds: int = 300) -> dict[str, str]:
-        """Issue a private bearer URL for an uncompressed cloud file for 1–3600 seconds."""
-        return {"url": await _run(storage.signed_url, path, seconds)}
+    def exists(path: str) -> dict[str, bool]:
+        """Check whether a logical file exists, including archived files."""
+        return {"exists": storage.exists(path)}
 
-    def add(fn: Callable[..., Any], *required: Permission, destructive: bool = False) -> None:
-        if storage.allows(*required):
-            server.add_tool(
-                fn,
-                name=prefix + fn.__name__,
-                structured_output=True,
-                meta=meta,
-                annotations=ToolAnnotations(
-                    readOnlyHint=required == (Permission.READ,),
-                    destructiveHint=destructive,
-                    openWorldHint=storage.cloud,
-                ),
-            )
+    def read_text(path: str) -> dict[str, str]:
+        """Read a complete UTF-8 document up to 256 KiB."""
+        return {"text": storage.read_text(path)}
 
-    for view in (list_files, file_info, download_file):
-        add(view, Permission.READ)
-    add(save_file, Permission.WRITE)
-    add(copy_file, Permission.READ, Permission.WRITE)
-    add(rename_file, Permission.READ, Permission.WRITE, Permission.DELETE, destructive=True)
-    add(archive_file, Permission.READ, Permission.WRITE, destructive=True)
-    add(restore_file, Permission.READ, Permission.WRITE)
-    add(delete_file, Permission.DELETE, destructive=True)
+    def upload_part(upload_id: str, position: int, data_base64: str) -> dict[str, int]:
+        """Submit one base64-encoded upload part at its zero-based position."""
+        return storage.transfers.put(upload_id, position, _decode(data_base64))
+
+    def empty_trash(limit: int = 100) -> dict[str, int]:
+        """Permanently purge up to limit trashed files including their history."""
+        return {"purged": storage.versions.empty_trash(limit)}
+
+    def backup() -> dict[str, str]:
+        """Save this namespace in the host's configured Restic repository."""
+        return {"snapshot_id": snapshot(storage)}
+
+    def list_backups(cursor: str | None = None, limit: int = 50) -> Snapshots:
+        """Page through this namespace's Restic snapshot IDs and timestamps."""
+        return list_snapshots(storage, cursor, limit)
+
+    def restore_backup(snapshot_id: str) -> dict[str, int]:
+        """Restore an explicit snapshot into an empty or identical namespace."""
+        return {"files": restore_snapshot(storage, snapshot_id)}
+
+    r, w, d, m, share = (
+        Permission.READ,
+        Permission.WRITE,
+        Permission.DELETE,
+        Permission.MANAGE,
+        Permission.SHARE,
+    )
+    group = Feature.FILES
+    add(group, "list_files", storage.list_files, r, read=True, core=True)
+    add(group, "file_info", file_info, r, read=True, core=True)
+    add(group, "download_file", download_file, r, read=True, core=True)
+    add(group, "save_file", save_file, w, core=True)
+    add(group, "copy_file", storage.copy, r, w, core=True)
+    add(group, "rename_file", storage.rename, r, w, d, destructive=True, core=True)
+    add(group, "archive_file", storage.archive, r, w, destructive=True, core=True)
+    add(group, "restore_file", storage.restore, r, w, core=True)
+    add(group, "delete_file", delete_file, d, destructive=True, core=True)
+    add(group, "update_file", update_file, r, w, d, destructive=True)
+    add(group, "append_file", append_file, r, w, d, destructive=True)
+    add(group, "read_text", read_text, r, read=True)
+    add(group, "write_text", storage.write_text, w, destructive=True)
+    add(group, "exists", exists, r, read=True)
+    add(group, "set_metadata", storage.set_metadata, r, w, destructive=True)
+    add(group, "batch_operations", storage.directories.batch, r, w, d, destructive=True)
+
+    group = Feature.DIRECTORIES
+    dirs = storage.directories
+    add(group, "create_directory", dirs.create, w)
+    add(group, "move_directory", dirs.move, r, w, d, destructive=True)
+    add(group, "copy_directory", dirs.copy, r, w)
+    add(group, "delete_directory", dirs.delete, r, d, destructive=True)
+    add(group, "tree", dirs.tree, r, read=True)
+    add(group, "directory_size", dirs.size, r, read=True)
+
+    group = Feature.TRANSFERS
+    tx = storage.transfers
+    add(group, "prepare_upload", tx.prepare, w)
+    add(group, "upload_part", upload_part, w)
+    add(group, "complete_upload", tx.complete, w)
+    add(group, "abort_upload", tx.abort, w, destructive=True)
+    add(group, "transfer_status", tx.status, w, read=True)
+    if storage._import_hosts:
+        add(group, "import_url", tx.import_url, w, external=True)
+    if storage.cloud and find_spec("botocore"):
+        add(group, "sign_upload_part", tx.sign_part, w, share, external=True)
+
+    life = storage.lifecycle
     if storage.cloud:
-        add(share_file, Permission.READ, Permission.SHARE)
+        add(Feature.SHARING, "share_file", life.share, r, share, external=True, core=True)
+        add(
+            Feature.SHARING,
+            "revoke_share",
+            life.revoke,
+            share,
+            destructive=True,
+            external=True,
+            core=True,
+        )
+        add(Feature.SHARING, "export_file", life.export, r, share, external=True)
+        add(Feature.LIFECYCLE, "offload_file", life.offload, r, w, destructive=True)
+        add(Feature.LIFECYCLE, "hydrate_file", life.hydrate, r, w)
+        add(Feature.LIFECYCLE, "evict_file", life.evict, r, w, destructive=True)
+    add(Feature.LIFECYCLE, "compress_file", life.compress, r, m, destructive=True)
+
+    group = Feature.VERSIONING
+    versions = storage.versions
+    add(group, "trash_file", versions.trash, d, destructive=True)
+    add(group, "list_trash", versions.list_trash, r, read=True)
+    add(group, "restore_trash", versions.restore_trash, r, w)
+    add(group, "empty_trash", empty_trash, d, m, destructive=True)
+    add(group, "list_versions", versions.list_versions, r, read=True)
+    add(group, "restore_version", versions.restore_version, r, w, d, destructive=True)
+
+    group = Feature.ADMIN
+    admin = storage.admin
+    add(group, "stats", admin.stats, r, m, read=True)
+    add(group, "get_quota", admin.quota, m, read=True)
+    add(group, "analyze_usage", admin.analyze, r, m, read=True)
+    add(group, "find_duplicates", admin.duplicates, r, m, read=True)
+    add(group, "verify_integrity", admin.verify, r, m, read=True)
+    if storage._retention is None or storage.allows(d):
+        add(group, "cleanup", admin.cleanup, m, destructive=True)
+    add(group, "health", admin.health, m, read=True)
+    add(Feature.BACKUP, "backup", backup, r, m, external=True)
+    add(Feature.BACKUP, "list_backups", list_backups, r, m, read=True, external=True)
+    add(Feature.BACKUP, "restore_backup", restore_backup, r, w, m, external=True, destructive=True)

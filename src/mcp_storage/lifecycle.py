@@ -37,6 +37,12 @@ class Share:
     expires_at: int
 
 
+@dataclass(frozen=True)
+class Export:
+    file: FileInfo
+    download: Share
+
+
 class Lifecycle:
     def __init__(self, storage: "Storage"):
         self.s = storage
@@ -157,11 +163,22 @@ class Lifecycle:
 
     def share(self, path: str, seconds: int = 300) -> Share:
         """Create an independent temporary original for sharing, including XZ and Zstd files."""
+        self.s._require(Permission.READ, Permission.SHARE)
+        return self._share(self.s._record(path), seconds)
+
+    def export(self, path: str, expected_sha256: str, seconds: int = 300) -> Export:
+        """Export a specific revision with metadata and a revocable URL to its original bytes."""
+        self.s._require(Permission.READ, Permission.SHARE)
+        rec = self.s._record(path)
+        if rec.info.sha256 != expected_sha256:
+            raise Conflict("File changed before export")
+        return Export(rec.info, self._share(rec, seconds))
+
+    def _share(self, rec: Record, seconds: int) -> Share:
         s = self.s
-        s._require(Permission.READ, Permission.SHARE)
+        path = rec.info.path
         if not s.cloud or not 1 <= seconds <= 3600:
             raise Invalid("Sharing requires cloud storage and a lifetime of 1–3600 seconds")
-        rec = s._record(path)
         key = uuid4().hex
         with s._db.transaction() as c:
             s._db.queue(c, key, 86400, True)
