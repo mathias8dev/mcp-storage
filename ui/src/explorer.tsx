@@ -1,11 +1,13 @@
 import {
-  Finder, dirname, formatFileSize, selectSelectedItems, useFinder, useFinderStore, type FileItem,
+  Finder, dirname, formatFileSize, selectSelectedItems, useFinder, useFinderStore, type FileItem, type Location,
 } from "@marimo-team/react-finder";
 import { Size } from "react-stately/useVirtualizerState";
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type RefObject } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type RefObject } from "react";
+import { catalogConnection, type FileManagerConnection, type Source } from "./connection";
 import { Confirm, Details, Revisions, downloadFile, errorMessage } from "./details";
+import { canDownload, createFileAdapter, downloadSourceFile, SourceFileDetails } from "./file-source";
 import { match, shortcutLabel, ShortcutHelp, type ShortcutId } from "./shortcuts";
-import { storedFile, type StorageClient } from "./storage";
+import { createStorageClient, storedFile, type StorageClient } from "./storage";
 
 type UploadProgress = { id: string; done: number; total: number };
 
@@ -153,8 +155,13 @@ function FileIcon({ item }: { item: FileItem }) {
   return <span aria-hidden="true" className={item.kind === "directory" ? "folder-icon" : "file-icon"}>{item.kind === "file" && ext?.toUpperCase()}</span>;
 }
 
-function Browser({ client, error, setError }: {
-  client: StorageClient; error: string; setError: (value: string) => void;
+function Browser({ source, client, manager, openFolder, error, setError }: {
+  source: Source;
+  client: StorageClient | undefined;
+  manager: FileManagerConnection;
+  openFolder: (source: string, path: string) => void;
+  error: string;
+  setError: (value: string) => void;
 }) {
   const store = useFinderStore();
   const path = useFinder(state => state.currentPath);
@@ -172,9 +179,10 @@ function Browser({ client, error, setError }: {
   const search = useRef<HTMLInputElement>(null);
   const uploadInput = useRef<HTMLInputElement>(null);
   const drop = useRef<((files: File[]) => void) | null>(null);
-  const canUpload = ["prepare_upload", "upload_part", "complete_upload"].every(client.has);
+  const has = (action: string) => client?.has(action) ?? false;
+  const canUpload = ["prepare_upload", "upload_part", "complete_upload"].every(has);
   const canTrash = (item: FileItem) => item.kind === "file"
-    ? client.has("trash_file") : client.has("directory_size") && client.has("delete_directory");
+    ? has("trash_file") : has("directory_size") && has("delete_directory");
   const detail = query.trim()
     ? opened
     : selected.length === 1 && selected[0].kind === "file" ? selected[0] : undefined;
@@ -182,12 +190,13 @@ function Browser({ client, error, setError }: {
   const clipboard = useFinder(state => state.clipboard);
   const browsing = view === "files" && !query.trim();
   const canRelocate = (item: FileItem, operation: "copy" | "cut") =>
-    client.has(item.kind === "directory"
+    has(item.kind === "directory"
       ? operation === "copy" ? "copy_directory" : "move_directory"
       : operation === "copy" ? "copy_file" : "rename_file");
 
   function refresh() {
-    store.getState().invalidate([store.getState().currentPath]);
+    const current = store.getState();
+    if (current.currentLocationId === source.id) current.invalidate([current.currentPath]);
   }
 
   function show(next: "files" | "trash") {
@@ -216,7 +225,7 @@ function Browser({ client, error, setError }: {
   }
 
   async function trash() {
-    if (!confirmation) return;
+    if (!client || !confirmation) return;
     setBusy(true);
     setError("");
     let count = 0;
@@ -232,7 +241,7 @@ function Browser({ client, error, setError }: {
       setBusy(false);
       setConfirmation(undefined);
       setOpened(undefined);
-      store.getState().clearSelection();
+      if (store.getState().currentLocationId === source.id) store.getState().clearSelection();
       refresh();
     }
   }
@@ -277,7 +286,8 @@ function Browser({ client, error, setError }: {
   async function downloadSelected(item: FileItem) {
     setError("");
     try {
-      await downloadFile(client, storedFile(item), item.name);
+      if (client) await downloadFile(client, storedFile(item), item.name);
+      else if (source.kind === "files") await downloadSourceFile(source, manager.connection, item);
     } catch (error) {
       if (!(error instanceof DOMException && error.name === "AbortError")) setError(errorMessage(error));
     }
@@ -295,7 +305,7 @@ function Browser({ client, error, setError }: {
   }
 
   function pasteAction(destination: string) {
-    if (!clipboard?.paths.length) return undefined;
+    if (!clipboard?.paths.length || clipboard.locationId !== source.id) return undefined;
     if (clipboard.paths.some(source => destination === source || destination.startsWith(source + "/"))) {
       return undefined;
     }
@@ -319,7 +329,7 @@ function Browser({ client, error, setError }: {
       if (!target.closest(".listing")) event.stopPropagation();
       return;
     }
-    const find = view === "files" ? () => search.current?.focus() : undefined;
+    const find = client && view === "files" ? () => search.current?.focus() : undefined;
     const cancel = () => {
       if (confirmation) setConfirmation(undefined);
       else if (newFolder) setNewFolder(false);
@@ -335,7 +345,7 @@ function Browser({ client, error, setError }: {
       Object.assign(available, selectedActions(selected), {
         paste: pasteAction(path),
         selectAll: target.closest(".listing") ? () => store.getState().selectAll() : undefined,
-        newFolder: client.has("create_directory") ? () => setNewFolder(true) : undefined,
+        newFolder: has("create_directory") ? () => setNewFolder(true) : undefined,
         refresh,
         up: path !== "/" ? () => { void store.getState().navigate(dirname(path)); } : undefined,
       });
@@ -351,8 +361,9 @@ function Browser({ client, error, setError }: {
   }
 
   const selection = selectedActions(selected);
+  const rootName = source.root_label;
+  const multiple = manager.sources.length > 1;
   return <div
-    className="shell"
     onKeyDownCapture={handleShortcut}
     onContextMenu={event => {
       if (!(event.target instanceof HTMLElement) || !event.target.closest(".listing") || busy || confirmation) {
@@ -360,10 +371,12 @@ function Browser({ client, error, setError }: {
       }
     }}
   >
-    <header className="masthead">
+    <header className={multiple ? "source-tools" : "masthead"}>
+      {!multiple && <>
       <span className="brand-icon" aria-hidden="true"><i /><i /><i /></span>
-      <h1>File Manager</h1>
-      {view === "files" && <label className="search">
+      <h1>{manager.title}</h1>
+      </>}
+      {client && view === "files" && <label className="search">
         <span aria-hidden="true">⌕</span>
         <input ref={search} type="search" aria-label="Search files" placeholder="Search files…" maxLength={256} value={query} onChange={e => {
           setQuery(e.currentTarget.value);
@@ -374,12 +387,12 @@ function Browser({ client, error, setError }: {
       <button className="shortcut-help" type="button" aria-label="Keyboard shortcuts" onClick={() => setHelp(true)}>?</button>
     </header>
     <div className="workspace">
-      <nav className="rail" aria-label="Storage views">
+      {has("list_trash") && <nav className="rail" aria-label="Storage views">
         <button aria-current={view === "files" ? "page" : undefined} onClick={() => show("files")}><span aria-hidden="true">▤</span> Files</button>
-        {client.has("list_trash") && <button aria-current={view === "trash" ? "page" : undefined} onClick={() => show("trash")}><span aria-hidden="true">⌫</span> Trash</button>}
-      </nav>
+        <button aria-current={view === "trash" ? "page" : undefined} onClick={() => show("trash")}><span aria-hidden="true">⌫</span> Trash</button>
+      </nav>}
       <main className="main">
-        {view === "trash" ? <>
+        {client && view === "trash" ? <>
           <div className="main-title"><h2>Trash</h2></div>
           <Revisions client={client} onRestore={refresh} />
         </> : <>
@@ -389,16 +402,16 @@ function Browser({ client, error, setError }: {
                 setQuery("");
                 setOpened(undefined);
                 void store.getState().navigate(crumb.path);
-              }}>{crumb.isRoot ? "Files" : crumb.name}</button></Finder.Breadcrumb>}
+              }}>{crumb.isRoot ? rootName : source.kind === "files" ? decodeURIComponent(crumb.name) : crumb.name}</button></Finder.Breadcrumb>}
             </Finder.Breadcrumbs>
             <div className="actions">
-              {client.has("create_directory") && <button onClick={() => setNewFolder(!newFolder)} aria-expanded={newFolder}>New folder</button>}
+              {has("create_directory") && <button onClick={() => setNewFolder(!newFolder)} aria-expanded={newFolder}>New folder</button>}
               <button onClick={() => setLayout(layout === "stack" ? "grid" : "stack")} aria-label={layout === "stack" ? "Grid view" : "List view"}>
                 {layout === "stack" ? "▦" : "☰"}
               </button>
             </div>
           </div>
-          {canUpload && <TransferQueue client={client} dir={path} refresh={refresh} input={uploadInput} bindDrop={handler => { drop.current = handler; }} />}
+          {client && canUpload && <TransferQueue client={client} dir={path} refresh={refresh} input={uploadInput} bindDrop={handler => { drop.current = handler; }} />}
           {newFolder && <form className="inline-form" onSubmit={createFolder}>
             <label className="field">Folder name<input name="folder" required autoFocus maxLength={200} disabled={busy} /></label>
             <button type="submit" className="primary" disabled={busy}>Create</button>
@@ -422,7 +435,7 @@ function Browser({ client, error, setError }: {
           {confirmation && <Confirm label="Move selection to trash" pending={busy} cancel={() => setConfirmation(undefined)} confirm={trash}>
             {confirmation.length} selected {confirmation.length === 1 ? "item" : "items"}. Files inside selected folders will also be moved to trash.
           </Confirm>}
-          {query.trim() ? <Search key={path + "\0" + query.trim()} client={client} dir={path} query={query.trim()} open={setOpened} /> :
+          {client && query.trim() ? <Search key={path + "\0" + query.trim()} client={client} dir={path} query={query.trim()} open={setOpened} /> :
             <div className="listing" data-path="" onDragOver={e => {
               if (drop.current && e.dataTransfer.types.includes("Files")) e.preventDefault();
             }} onDrop={e => {
@@ -430,13 +443,13 @@ function Browser({ client, error, setError }: {
               e.preventDefault();
               drop.current(Array.from(e.dataTransfer.files));
             }}>
-              {layout === "stack" && <div className="columns" aria-hidden="true"><span>Name</span><span>Location</span><span>Size</span></div>}
-              <Finder.List key={layout} aria-label="Files and folders" layout={layout}
+              {layout === "stack" && <div className="columns" aria-hidden="true"><span>Name</span><span>{client ? "Location" : "Type"}</span><span>Size</span></div>}
+              <Finder.List key={layout} aria-label={multiple ? source.label + " files and folders" : "Files and folders"} layout={layout}
                 virtualized
                 layoutOptions={layout === "stack"
                   ? { rowHeight: 46 }
                   : { minItemSize: new Size(140, 112), gap: 8 }}
-                dragAndDrop={client.has("rename_file") && client.has("move_directory")}
+                dragAndDrop={has("rename_file") && has("move_directory")}
                 className={"files-list " + layout}
                 renderEmptyState={state => <div className="empty">
                   <span className="folder-icon" aria-hidden="true" />
@@ -449,8 +462,10 @@ function Browser({ client, error, setError }: {
                   {({ isEditing }) => <>
                     <FileIcon item={item} />
                     {isEditing ? <Finder.RenameInput aria-label="New name" commitOnBlur={false} /> : <span className="row-name">{item.name}</span>}
-                    <span className="location">{item.kind === "file" && (item.meta?.remote ? "Cloud" : "Local")}</span>
-                    <span className="size">{item.kind === "file" ? formatFileSize(item.size) : ""}</span>
+                    <span className="location">{item.kind === "file" && (
+                      client ? (item.meta?.remote ? "Cloud" : "Local") : item.meta?.type === "symlink" ? "Link" : ""
+                    )}</span>
+                    <span className="size">{item.size !== undefined ? formatFileSize(item.size) : ""}</span>
                   </>}
                 </Finder.Item>}
               </Finder.List>
@@ -458,10 +473,16 @@ function Browser({ client, error, setError }: {
             </div>}
         </>}
       </main>
-      {view === "files" && detail?.kind === "file" && <Details key={detail.path + ":" + storedFile(detail).sha256}
+      {view === "files" && client && detail?.kind === "file" && <Details key={detail.path + ":" + storedFile(detail).sha256}
         file={storedFile(detail)} name={detail.name} client={client} close={closeDetails}
         history={detail.path === historyPath} setHistory={open => setHistoryPath(open ? detail.path : undefined)}
         refresh={() => { closeDetails(); refresh(); }} />}
+      {source.kind === "files" && detail?.kind === "file" && <SourceFileDetails
+        key={detail.path} source={source} item={detail} client={manager.connection} close={closeDetails}
+        copies={manager.copies.filter(route => route.source === source.id).map(route => ({
+          route, label: manager.sources.find(location => location.id === route.destination)!.label,
+          openFolder: path => openFolder(route.destination, dirname("/" + path)),
+        }))} />}
     </div>
     {browsing && <Finder.ContextMenu aria-label="File actions menu" className="file-menu" popoverProps={{ className: "file-menu-popover" }}>
       {({ target, selection, close }) => {
@@ -477,7 +498,7 @@ function Browser({ client, error, setError }: {
 
         if (!target) return <>
           {menuItem("Upload", canUpload ? () => uploadInput.current?.click() : undefined)}
-          {menuItem("New folder", client.has("create_directory") ? () => setNewFolder(true) : undefined, "newFolder")}
+          {menuItem("New folder", has("create_directory") ? () => setNewFolder(true) : undefined, "newFolder")}
           {menuItem("Paste here", pasteAction(path), "paste")}
           {menuItem("Refresh folder", refresh, "refresh")}
         </>;
@@ -489,8 +510,9 @@ function Browser({ client, error, setError }: {
             menuItem("Open folder", () => { void store.getState().navigate(target.path); })}
           {items.length === 1 && target.kind === "file" && <>
             {menuItem("Details", () => showDetails(target))}
-            {menuItem("Download", client.has("download_file") ? () => { void downloadSelected(target); } : undefined)}
-            {menuItem("Version history", client.has("list_versions") ? () => showDetails(target, true) : undefined)}
+            {menuItem("Download", (source.kind === "files" ? canDownload(source, target) : has("download_file"))
+              ? () => { void downloadSelected(target); } : undefined)}
+            {menuItem("Version history", has("list_versions") ? () => showDetails(target, true) : undefined)}
           </>}
           {menuItem("Rename", actions.rename, "rename")}
           {menuItem("Copy", actions.copy, "copy")}
@@ -505,10 +527,79 @@ function Browser({ client, error, setError }: {
   </div>;
 }
 
-export function Explorer({ client }: { client: StorageClient }) {
+function Locations({ manager, clients, error, setError }: {
+  manager: FileManagerConnection;
+  clients: Map<string, StorageClient>;
+  error: string;
+  setError: (value: string) => void;
+}) {
+  const store = useFinderStore();
+  const currentId = useFinder(state => state.currentLocationId);
+  const currentPath = useFinder(state => state.currentPath);
+  const [unavailable, setUnavailable] = useState<Source>();
+  const paths = useRef(new Map<string, string>());
+  const current = manager.sources.find(source => source.id === currentId)!;
+
+  useEffect(() => { paths.current.set(currentId, currentPath); }, [currentId, currentPath]);
+
+  async function navigate(id: string, path: string) {
+    const previous = store.getState();
+    paths.current.set(previous.currentLocationId, previous.currentPath);
+    setUnavailable(undefined);
+    setError("");
+    const cached = previous.cache[id]?.directories[path] !== undefined;
+    await previous.navigate(path, { locationId: id });
+    const next = store.getState();
+    if (cached && next.currentLocationId === id && next.currentPath === path) await next.refresh();
+  }
+
+  function choose(source: Source) {
+    if (!source.available) setUnavailable(source);
+    else if (source.id !== currentId) void navigate(source.id, paths.current.get(source.id) ?? "/");
+    else setUnavailable(undefined);
+  }
+
+  return <div className="shell">
+    {manager.sources.length > 1 && <header className="masthead">
+      <span className="brand-icon" aria-hidden="true"><i /><i /><i /></span>
+      <h1>{manager.title}</h1>
+      <nav aria-label="Storage locations" className="source-tabs">
+        {manager.sources.map(source => <button key={source.id} type="button"
+          aria-pressed={(unavailable?.id ?? currentId) === source.id}
+          aria-controls="explorer-files" onClick={() => choose(source)}>{source.label}</button>)}
+      </nav>
+    </header>}
+    <div id="explorer-files">
+      {unavailable ? <main className="main">
+        <h2>{unavailable.label} storage unavailable</h2>
+        {unavailable.kind === "catalog" && <p className="muted">{unavailable.unavailable}</p>}
+      </main> : <Browser key={currentId} source={current} client={clients.get(currentId)}
+        manager={manager} openFolder={(id, path) => { void navigate(id, path); }}
+        error={error} setError={setError} />}
+    </div>
+  </div>;
+}
+
+export function Explorer({ manager }: { manager: FileManagerConnection }) {
   const [error, setError] = useState("");
-  return <Finder adapter={client.adapter} selectionMode="multiple" shortcuts={false} showHidden
+  const { locations, clients } = useMemo(() => {
+    const locations: Location[] = [];
+    const clients = new Map<string, StorageClient>();
+    for (const source of manager.sources) {
+      if (!source.available) continue;
+      if (source.kind === "catalog") {
+        const client = createStorageClient(catalogConnection(manager.connection, source));
+        clients.set(source.id, client);
+        locations.push({ id: source.id, name: source.label, adapter: client.adapter });
+      } else {
+        locations.push({ id: source.id, name: source.label, adapter: createFileAdapter(source, manager.connection) });
+      }
+    }
+    return { locations, clients };
+  }, [manager]);
+  if (!locations.length) return <main className="initial" role="alert">File browsing is unavailable.</main>;
+  return <Finder locations={locations} selectionMode="multiple" shortcuts={false} showHidden
     onNavigate={() => setError("")} onError={error => setError(errorMessage(error))}>
-    <Browser client={client} error={error} setError={setError} />
+    <Locations manager={manager} clients={clients} error={error} setError={setError} />
   </Finder>;
 }

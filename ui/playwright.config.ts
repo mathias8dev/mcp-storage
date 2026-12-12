@@ -12,7 +12,7 @@ export default defineConfig({
     launchOptions: { executablePath: process.env.MCP_STORAGE_TEST_CHROMIUM },
   },
   webServer: {
-    command: '"${MCP_STORAGE_TEST_PYTHON:-../.venv/bin/python}" ../examples/file_manager.py --demo --document dist/file-manager.html --port ' + port,
+    command: '"${MCP_STORAGE_TEST_PYTHON:-../.venv/bin/python}" ../examples/file_manager.py --demo --port ' + port,
     url: address + "/storage",
     reuseExistingServer: false,
     stderr: "pipe",

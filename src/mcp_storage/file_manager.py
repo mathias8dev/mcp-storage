@@ -1,9 +1,12 @@
-"""Mount the optional React Finder bundle on a host that already owns storage tools."""
+"""Mount the packaged file explorer on a host that already owns its file tools."""
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from gzip import decompress
 from hashlib import sha256
 from html import escape
+from importlib.resources import files
 from pathlib import Path
 from secrets import token_urlsafe
 from typing import Any
@@ -49,6 +52,96 @@ _ACTIONS = frozenset(
 )
 
 
+@dataclass(frozen=True)
+class CatalogSource:
+    """A catalog served by register_storage_tools, with the same tool prefix."""
+
+    id: str
+    label: str
+    prefix: str = "storage_"
+    root_label: str = "Files"
+    unavailable: str = "Storage is unavailable."
+
+
+@dataclass(frozen=True)
+class FileSource:
+    """A host filesystem served by offset listing, bounded text and HTTPS link tools."""
+
+    id: str
+    label: str
+    list_tool: str
+    read_tool: str | None = None
+    download_tool: str | None = None
+    root_label: str = "/"
+    download_args: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class FileCopy:
+    """A host-managed copy from a FileSource to a CatalogSource."""
+
+    source: str
+    destination: str
+    submit_tool: str
+    status_tool: str
+
+
+def _catalog_actions(names: set[str], prefix: str, direct_upload: bool) -> list[str]:
+    return sorted(
+        action
+        for action in _ACTIONS
+        if prefix + action in names and (direct_upload or action != "sign_upload_part")
+    )
+
+
+def _source_manifest(
+    source: CatalogSource | FileSource, names: set[str], direct_upload: bool
+) -> dict[str, Any]:
+    base = {"id": source.id, "label": source.label, "root_label": source.root_label}
+    if isinstance(source, CatalogSource):
+        actions = _catalog_actions(names, source.prefix, direct_upload)
+        return {
+            **base,
+            "kind": "catalog",
+            "prefix": source.prefix,
+            "available": "list_files" in actions,
+            "unavailable": source.unavailable,
+            "actions": actions,
+        }
+    return {
+        **base,
+        "kind": "files",
+        "available": source.list_tool in names,
+        "list_tool": source.list_tool,
+        "read_tool": source.read_tool if source.read_tool in names else None,
+        "download_tool": source.download_tool if source.download_tool in names else None,
+        "download_args": source.download_args or {},
+    }
+
+
+def _validate_sources(
+    sources: Sequence[CatalogSource | FileSource], copies: Sequence[FileCopy]
+) -> None:
+    by_id = {source.id: source for source in sources}
+    if not sources or len(by_id) != len(sources):
+        raise Invalid("Configure at least one source and give each source a unique ID")
+    for source in sources:
+        if source.id == "constructor" or not re.fullmatch(r"[a-z][a-z0-9-]{0,39}", source.id):
+            raise Invalid("Invalid file source ID")
+        if isinstance(source, CatalogSource) and not re.fullmatch(
+            r"[a-zA-Z0-9_-]{0,40}", source.prefix
+        ):
+            raise Invalid("Invalid catalog tool prefix")
+    routes = {(copy.source, copy.destination) for copy in copies}
+    if len(routes) != len(copies):
+        raise Invalid("Configure only one copy per source and destination")
+    for copy in copies:
+        if not isinstance(by_id.get(copy.source), FileSource) or not isinstance(
+            by_id.get(copy.destination), CatalogSource
+        ):
+            raise Invalid("A copy must connect a file source to a catalog source")
+
+
 def _origins(domains: Iterable[str]) -> list[str]:
     result = []
     for value in domains:
@@ -69,17 +162,20 @@ def _origins(domains: Iterable[str]) -> list[str]:
 
 def register_file_manager(
     server: FastMCP,
-    document: Path,
+    document: Path | None = None,
     *,
     prefix: str = "storage_",
     browser_path: str | None = None,
     connect_domains: Iterable[str] = (),
     meta: dict[str, Any] | None = None,
+    title: str = "File Manager",
+    sources: Sequence[CatalogSource | FileSource] | None = None,
+    copies: Sequence[FileCopy] = (),
 ) -> None:
     """Expose the file manager via MCP Apps and optionally mount its same-origin web page.
 
-    Register storage tools before serving the app, using the same prefix and trust
-    context. The host authenticates the MCP endpoint, including browser requests.
+    Register file tools under the host's trust context before serving the app.
+    The host authenticates the MCP endpoint, including browser requests.
     The browser route itself serves static HTML with no catalog data or credentials.
     """
     if not re.fullmatch(r"[a-zA-Z0-9_-]{0,40}", prefix):
@@ -90,7 +186,15 @@ def register_file_manager(
     if browser_path == endpoint:
         raise Invalid("Choose a browser path distinct from the MCP endpoint")
     domains = _origins(connect_domains)
-    html = document.read_text(encoding="utf-8")
+    if sources is not None or copies:
+        _validate_sources(tuple(sources or ()), copies)
+    configured_sources = tuple(sources) if sources is not None else None
+    configured_copies = tuple(copies)
+    html = (
+        document.read_text(encoding="utf-8")
+        if document is not None
+        else decompress(files("mcp_storage").joinpath("file-manager.html.gz").read_bytes()).decode()
+    )
     opener = prefix + "open_file_manager"
     version = sha256(html.encode()).hexdigest()[:16]
     mount = f"ui://mcp-storage/{prefix}file-manager-{version}.html"
@@ -98,7 +202,7 @@ def register_file_manager(
         TextResource(
             uri=AnyUrl(mount),
             name=opener,
-            title="File Manager",
+            title=title,
             description="Browse and manage this application's storage.",
             mime_type="text/html;profile=mcp-app",
             text=html,
@@ -108,16 +212,33 @@ def register_file_manager(
 
     async def open_file_manager() -> dict[str, Any]:
         """Open an interactive explorer for this application's files and folders."""
-        actions = sorted(
-            t.name[len(prefix) :]
-            for t in await server.list_tools()
-            if t.name.startswith(prefix) and t.name[len(prefix) :] in _ACTIONS
-        )
-        if "list_files" not in actions:
+        names = {tool.name for tool in await server.list_tools()}
+        if configured_sources is None:
+            actions = _catalog_actions(names, prefix, bool(domains))
+            if "list_files" not in actions:
+                raise ToolError("File browsing is unavailable for this registration")
+            return {"prefix": prefix, "actions": actions}
+        locations = [
+            _source_manifest(source, names, bool(domains)) for source in configured_sources
+        ]
+        available = {source["id"] for source in locations if source["available"]}
+        if not available:
             raise ToolError("File browsing is unavailable for this registration")
-        if not domains:
-            actions = [action for action in actions if action != "sign_upload_part"]
-        return {"prefix": prefix, "actions": actions}
+        return {
+            "title": title,
+            "sources": locations,
+            "copies": [
+                {
+                    "source": copy.source,
+                    "destination": copy.destination,
+                    "submit_tool": copy.submit_tool,
+                    "status_tool": copy.status_tool,
+                }
+                for copy in configured_copies
+                if {copy.source, copy.destination} <= available
+                and {copy.submit_tool, copy.status_tool} <= names
+            ],
+        }
 
     server.add_tool(
         open_file_manager,

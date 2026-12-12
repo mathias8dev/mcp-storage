@@ -138,13 +138,10 @@ The gate runs Ruff, strict mypy, pytest and the package build. Tests use synthet
 ## Optional File Manager
 
 The File Manager uses React Finder for its paginated explorer. It calls the storage tools
-registered by the host and uses the same catalog and permissions. Its HTML bundle runs
-as a same-origin web page or as an MCP Apps resource. Build it from this repository
-with Node.js 24 and Python 3.12 or later.
+registered by the host and uses the same catalog and permissions. The Python package
+includes the explorer HTML for MCP Apps and same-origin web pages.
 
 ```sh
-npm ci --prefix ui
-npm run --prefix ui build
 uv run --locked --extra mcp python examples/file_manager.py --demo
 ```
 
@@ -152,23 +149,16 @@ Open [the local demo](http://127.0.0.1:8120/storage). The sample files live in a
 temporary namespace for that process. The demo binds to loopback. Omit
 `--demo` and use `--root` for a persistent local workspace.
 
-To integrate the explorer, copy `ui/dist/file-manager.html` into the application's
-image and register it after the storage tools, using the same prefix.
+Install `mcp-storage[mcp]` from the SDK revision or wheel used by your project.
+Register the explorer after the storage tools with the same prefix.
 
 ```python
-from pathlib import Path
-
 from mcp_storage.file_manager import register_file_manager
 
-register_file_manager(
-    app,
-    Path("/app/file-manager.html"),
-    prefix="storage_",
-    browser_path="/storage",
-)
+register_file_manager(app, browser_path="/storage")
 ```
 
-The bundle is self-contained. Node.js is needed only during its build. The host
+Consumers need Python to serve the self-contained bundle. The host
 must protect the MCP endpoint for browser requests, for example with same-origin
 session authentication. The HTML route serves a static shell and the browser client
 uses its own origin to call MCP. Omit `browser_path` to expose only the MCP Apps
@@ -176,6 +166,49 @@ entry point. In a compatible MCP Apps host, invoke `storage_open_file_manager`.
 Pass `meta=` with the host's OAuth tool metadata when needed. Maintenance deployments
 currently forward only the MCP endpoint for ordinary children, so browser access
 via that gateway requires web routing and browser authentication.
+
+### Multiple sources
+
+Declare sources and copies when the host already owns the corresponding tools.
+Each location keeps its last open folder. Registered tools determine the actions
+shown for a source. The host authenticates the requests and enforces path scope
+and permissions.
+
+```python
+from mcp_storage.file_manager import CatalogSource, FileCopy, FileSource, register_file_manager
+
+register_file_manager(
+    app,
+    prefix="",
+    sources=[
+        FileSource("local", "Local", list_tool="list_workspace", download_tool="publish_artifact"),
+        CatalogSource("cloud", "Cloud"),
+    ],
+    copies=[FileCopy("local", "cloud", "copy_to_cloud", "cloud_copy_status")],
+)
+```
+
+`CatalogSource` uses the ordinary storage tool contracts. `FileSource` maps
+existing filesystem tools that return structured MCP content.
+
+| Tool | Arguments | Structured result |
+|---|---|---|
+| List (required) | `path` relative to the source root (`.` for root), `offset`, `limit` | `entries` with `path`, `name`, `type` (`file`, `directory`, `symlink`), and `size` in bytes, plus `total` and `next_offset` |
+| Text preview (`read_tool`) | `path`, `offset=0`, `limit=65536`, `encoding="text"` | `data` as text and `eof` |
+| Download (`download_tool`) | `path` and optional public invocation options in `download_args` | `url` as an HTTPS link |
+| Copy and status (`FileCopy`) | `path` from the source | `copy` with the destination `path` relative to its catalog, `state` (`queued`, `copying`, `verifying`, `copied`, `failed`), `size`, `received`, and nullable `error`. Status returns `copy: null` for a file with no request. |
+
+The filesystem source offers viewing, text preview and link downloads. The host
+implements copy policy, integrity checks and durable job status. Use only a
+public path and non-secret options in the registration, since the client receives
+the manifest. Configure optional sources such as B2 by registering their tools
+when the backend is available.
+
+SDK maintainers update the package asset with `npm ci --prefix ui` and
+`npm run --prefix ui package` after changing the explorer. CI compares the
+packaged HTML with a fresh build. An explicit `document` still mounts custom HTML.
+
+### Catalog actions
 
 Enable the file, directory, transfer, versioning and sharing groups as appropriate.
 The manager offers list and grid views, catalog search, file and directory

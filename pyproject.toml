@@ -1,6 +1,6 @@
 [project]
 name = "mcp-storage"
-version = "0.2.0"
+version = "0.3.0"
 description = "Embedded file storage for independent Python and MCP applications"
 readme = "README.md"
 requires-python = ">=3.12"

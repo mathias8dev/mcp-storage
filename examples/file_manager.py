@@ -12,7 +12,7 @@ from mcp_storage.file_manager import register_file_manager
 from mcp_storage.tools import register_storage_tools
 
 
-def run(root: Path, document: Path, port: int, demo: bool) -> None:
+def run(root: Path, document: Path | None, port: int, demo: bool) -> None:
     app = FastMCP(
         "File Manager", host="127.0.0.1", port=port, stateless_http=True, json_response=True
     )
@@ -43,7 +43,9 @@ def run(root: Path, document: Path, port: int, demo: bool) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path("storage"))
-    parser.add_argument("--document", type=Path, default=Path("ui/dist/file-manager.html"))
+    parser.add_argument(
+        "--document", type=Path, help="Override the packaged explorer for development"
+    )
     parser.add_argument("--port", type=int, default=8120)
     parser.add_argument("--demo", action="store_true", help="Use disposable sample files")
     args = parser.parse_args()

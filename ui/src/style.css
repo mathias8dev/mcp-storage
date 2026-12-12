@@ -65,6 +65,38 @@ small { font-size: .85rem; }
   background: #28233d;
   color: #f9f8ff;
 }
+.masthead:has(.source-tabs) { flex-wrap: wrap; }
+.source-tabs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: .2rem;
+  margin-left: auto;
+  padding: .2rem;
+  border-radius: .65rem;
+  background: #ffffff19;
+}
+.source-tabs button {
+  color: inherit;
+  background: transparent;
+  border-color: transparent;
+}
+.source-tabs button:hover:not(:disabled) { background: #ffffff20; border-color: transparent; }
+.source-tabs button[aria-pressed=true] { color: var(--primary); background: white; }
+.source-tools {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: .5rem;
+  padding: .55rem 1rem 0;
+  color: var(--ink);
+}
+.source-tools .search { border-color: var(--line); background: var(--canvas); }
+.source-tools .search input::placeholder { color: var(--muted); }
+.source-tools .shortcut-help, .source-tools .shortcut-help:hover:not(:disabled) {
+  color: var(--primary);
+  border-color: var(--line);
+}
+.file-copy { margin-top: 1rem; }
 .brand-icon {
   width: 2rem;
   height: 2rem;

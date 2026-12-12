@@ -46,7 +46,7 @@ jobs:
         run: |
           npm ci --prefix ui
           npm run --prefix ui check
-          npm run --prefix ui build
+          npm run --prefix ui check-package
       - name: Test File Manager in Chromium
         working-directory: ui
         run: |

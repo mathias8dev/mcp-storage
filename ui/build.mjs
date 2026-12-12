@@ -1,5 +1,6 @@
 import { build } from "esbuild";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { gzipSync, gunzipSync } from "node:zlib";
 
 const result = await build({
   entryPoints: ["src/main.tsx"],
@@ -26,3 +27,12 @@ const html = '<!doctype html><html lang="en"><head><meta charset="utf-8">' +
 await mkdir("dist", { recursive: true });
 await writeFile("dist/file-manager.html", html);
 console.log("dist/file-manager.html (" + Math.round(Buffer.byteLength(html) / 1024) + " KiB)");
+
+const packaged = new URL("../src/mcp_storage/file-manager.html.gz", import.meta.url);
+if (process.argv.includes("--package")) {
+  await writeFile(packaged, gzipSync(html, { level: 9 }));
+} else if (process.argv.includes("--check-package")) {
+  if (gunzipSync(await readFile(packaged)).toString("utf8") !== html) {
+    throw new Error("The packaged explorer is stale. Run npm run --prefix ui package");
+  }
+}

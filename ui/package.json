@@ -5,6 +5,8 @@
   "scripts": {
     "check": "tsc --noEmit",
     "build": "node build.mjs",
+    "package": "node build.mjs --package",
+    "check-package": "node build.mjs --check-package",
     "test": "playwright test"
   },
   "dependencies": {

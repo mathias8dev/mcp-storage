@@ -2,7 +2,6 @@ import { createRoot } from "react-dom/client";
 import { connect } from "./connection";
 import { errorMessage } from "./details";
 import { Explorer } from "./explorer";
-import { createStorageClient } from "./storage";
 import "./style.css";
 
 const app = createRoot(document.getElementById("root")!);
@@ -13,6 +12,6 @@ function showError(error: unknown) {
     <p className="error" role="alert">{errorMessage(error)}</p>
   </main>);
 }
-void connect(connection => {
-  app.render(<Explorer client={createStorageClient(connection)} />);
+void connect(manager => {
+  app.render(<Explorer key={JSON.stringify(manager.sources)} manager={manager} />);
 }, showError).catch(showError);

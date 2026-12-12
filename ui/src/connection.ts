@@ -10,7 +10,45 @@ export interface Connection {
   openLink(url: string): Promise<void>;
 }
 
-const manifest = z.object({ prefix: z.string(), actions: z.array(z.string()) });
+const catalogTools = { prefix: z.string(), actions: z.array(z.string()) };
+const sourceFields = {
+  id: z.string(), label: z.string(), root_label: z.string(), available: z.boolean(),
+};
+const catalogSource = z.object({
+  ...sourceFields, ...catalogTools, kind: z.literal("catalog"), unavailable: z.string(),
+});
+const fileSource = z.object({
+  ...sourceFields, kind: z.literal("files"), list_tool: z.string(), read_tool: z.string().nullable(),
+  download_tool: z.string().nullable(), download_args: z.record(z.string(), z.unknown()),
+});
+const copy = z.object({
+  source: z.string(), destination: z.string(), submit_tool: z.string(), status_tool: z.string(),
+});
+const manifest = z.union([
+  z.object({
+    title: z.string(), sources: z.array(z.discriminatedUnion("kind", [catalogSource, fileSource])),
+    copies: z.array(copy),
+  }),
+  z.object(catalogTools),
+]);
+
+export type Source = z.infer<typeof catalogSource> | z.infer<typeof fileSource>;
+export type FileSource = z.infer<typeof fileSource>;
+export type FileCopy = z.infer<typeof copy>;
+export interface FileManagerConnection {
+  title: string;
+  sources: Source[];
+  copies: FileCopy[];
+  connection: Connection;
+}
+
+export function catalogConnection(connection: Connection, source: z.infer<typeof catalogSource>): Connection {
+  return {
+    actions: new Set(source.actions),
+    call: (action, args, signal) => connection.call(source.prefix + action, args, signal),
+    openLink: connection.openLink,
+  };
+}
 
 interface ToolResult {
   isError?: boolean;
@@ -29,22 +67,45 @@ function bind(
   result: ToolResult,
   call: (name: string, args: Record<string, unknown>, signal?: AbortSignal) => Promise<ToolResult>,
   openLink: Connection["openLink"],
-): Connection {
-  const { prefix, actions } = manifest.parse(data(result));
-  const enabled = new Set(actions);
-  return {
+): FileManagerConnection {
+  const opened = manifest.parse(data(result));
+  const configured = "sources" in opened ? opened : {
+    title: "File Manager",
+    sources: [catalogSource.parse({
+      ...opened, id: "catalog", kind: "catalog", label: "Files", root_label: "Files",
+      available: opened.actions.includes("list_files"), unavailable: "Storage is unavailable.",
+    })],
+    copies: [],
+  };
+  const enabled = new Set<string>();
+  for (const source of configured.sources) {
+    if (!source.available) continue;
+    if (source.kind === "catalog") {
+      for (const action of source.actions) enabled.add(source.prefix + action);
+    } else {
+      enabled.add(source.list_tool);
+      if (source.read_tool) enabled.add(source.read_tool);
+      if (source.download_tool) enabled.add(source.download_tool);
+    }
+  }
+  for (const action of configured.copies) {
+    enabled.add(action.submit_tool);
+    enabled.add(action.status_tool);
+  }
+  const connection: Connection = {
     actions: enabled,
-    async call(action, args, signal) {
-      if (!enabled.has(action)) throw new Error("This action is unavailable");
+    async call(name, args, signal) {
+      if (!enabled.has(name)) throw new Error("This action is unavailable");
       signal?.throwIfAborted();
-      return data(await call(prefix + action, args, signal));
+      return data(await call(name, args, signal));
     },
     openLink,
   };
+  return { ...configured, connection };
 }
 
 export async function connect(
-  onConnected: (connection: Connection) => void,
+  onConnected: (connection: FileManagerConnection) => void,
   onError: (error: unknown) => void,
 ): Promise<void> {
   const endpoint = document.querySelector<HTMLMetaElement>('meta[name="mcp-endpoint"]')?.content;
