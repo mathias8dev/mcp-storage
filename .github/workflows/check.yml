@@ -1,0 +1,44 @@
+name: Check
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  sdk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: local-ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    env:
+      MCS_TEST_POSTGRES: postgresql://postgres:local-ci@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          python3 -m venv "$RUNNER_TEMP/uv-env"
+          "$RUNNER_TEMP/uv-env/bin/pip" install uv==0.13.5
+          echo "$RUNNER_TEMP/uv-env/bin" >> "$GITHUB_PATH"
+          sudo apt-get update -qq
+          sudo apt-get install -y restic
+      - run: uv sync --locked --all-extras
+      - run: |
+          uv run --locked --all-extras ruff format --check .
+          uv run --locked --all-extras ruff check .
+          uv run --locked --all-extras mypy
+      - run: uv run --locked --all-extras pytest -q
+      - run: uv build
+      - name: Smoke-test the SDK without MCP or PostgreSQL
+        run: |
+          uv venv --python 3.12 "$RUNNER_TEMP/sdk"
+          uv pip install --python "$RUNNER_TEMP/sdk/bin/python" dist/*.whl
+          "$RUNNER_TEMP/sdk/bin/python" examples/local.py
