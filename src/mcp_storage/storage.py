@@ -53,8 +53,15 @@ class Storage:
     def close(self) -> None:
         self._db.engine.dispose()
 
+    @property
+    def cloud(self) -> bool:
+        return self._objects.cloud
+
+    def allows(self, *needed: Permission) -> bool:
+        return self._permissions.issuperset(needed)
+
     def _require(self, *needed: Permission) -> None:
-        if not self._permissions.issuperset(needed):
+        if not self.allows(*needed):
             raise Forbidden("Operation is not permitted")
 
     def _record(self, path: str) -> Record:
@@ -151,14 +158,22 @@ class Storage:
 
     def read(self, path: str, *, offset: int = 0, length: int = MAX_RANGE) -> bytes:
         """Read a bounded slice. Partial reads cannot verify a whole-file digest."""
+        return self.read_chunk(path, offset=offset, length=length)[1]
+
+    def read_chunk(
+        self, path: str, *, offset: int, length: int, expected_sha256: str | None = None
+    ) -> tuple[FileInfo, bytes]:
+        """Resolve metadata and data from one immutable object, even across a rename."""
         if offset < 0 or not 1 <= length <= MAX_RANGE:
             raise Invalid("Expected a non-negative offset and length in 1–8388608")
         rec = self._record(path)
+        if expected_sha256 is not None and expected_sha256 != rec.info.sha256:
+            raise Conflict("File changed during download")
         if offset == 0 and length >= rec.info.size:
-            return b"".join(self._stream(rec))
+            return rec.info, b"".join(self._stream(rec))
         if offset >= rec.info.size:
-            return b""
-        return self._objects.part(rec, offset, min(length, rec.info.size - offset))
+            return rec.info, b""
+        return rec.info, self._objects.part(rec, offset, min(length, rec.info.size - offset))
 
     def download(self, path: str, destination: Path) -> FileInfo:
         """Atomically publish a verified download at a host-selected, unused path."""

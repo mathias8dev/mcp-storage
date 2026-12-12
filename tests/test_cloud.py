@@ -46,6 +46,24 @@ def test_multipart_download_range_and_signature(factory, cloud):
     link = store.signed_url("movie", seconds=123)
     assert parse_qs(urlparse(link).query)["X-Amz-Expires"] == ["123"]
     response = httpx.get(link, headers={"Range": "bytes=17-42"})
+    import asyncio
+
+    from mcp.server.fastmcp import FastMCP
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    from mcp_storage.tools import register_storage_tools
+
+    async def share():
+        host = FastMCP("cloud")
+        register_storage_tools(host, store)
+        async with create_connected_server_and_client_session(host) as client:
+            shared = await client.call_tool("share_file", {"path": "movie", "seconds": 60})
+            assert not shared.isError
+            assert parse_qs(urlparse(shared.structuredContent["url"]).query)["X-Amz-Expires"] == [
+                "60"
+            ]
+
+    asyncio.run(share())
     assert response.status_code == 206 and response.content == data[17:43]
     with pytest.raises(Invalid):
         store.signed_url("movie", 3601)

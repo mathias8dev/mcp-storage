@@ -53,7 +53,7 @@ class Codec(StrEnum):
     XZ = "xz"
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class FileInfo:
     path: str
     sha256: str
@@ -63,14 +63,14 @@ class FileInfo:
     archived: bool
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class Page:
     files: list[FileInfo]
     directories: list[str]
     next_cursor: str | None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class S3:
     bucket: str
     region: str
