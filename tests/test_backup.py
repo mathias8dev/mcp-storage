@@ -1,11 +1,29 @@
+import json
 import os
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
-from mcp_storage import Conflict, Forbidden, Invalid, Permission, Storage
-from mcp_storage.backup import list_snapshots, restore_snapshot, snapshot
+from mcp_storage import (
+    Compression,
+    Conflict,
+    Forbidden,
+    Invalid,
+    Permission,
+    Storage,
+    StorageError,
+    backup,
+    backup_jobs,
+)
+from mcp_storage.backup import BackupOptions, list_snapshots, restore_snapshot, snapshot
+from mcp_storage.backup_jobs import BackupPolicy, BackupState, backup_status, run_backup_if_due
+from mcp_storage.catalog import garbage
+from mcp_storage.payload import Objects
 
 
 def test_recovery_guards(tmp_path):
@@ -13,6 +31,152 @@ def test_recovery_guards(tmp_path):
         snapshot(Storage(tmp_path, namespace="demo", permissions=[Permission.READ]))
     with pytest.raises(Invalid):
         restore_snapshot(Storage(tmp_path, namespace="demo"), "latest")
+
+
+def test_snapshot_allows_concurrent_writes_and_protects_the_old_representation(
+    factory, monkeypatch
+):
+    source = factory()
+    writer = factory()
+    before = source.save("example.txt", b"before" * 50_000, compression=Compression.ARCHIVE)
+    reading = Event()
+    release = Event()
+    read_original = backup._read_original
+
+    def wait_then_read(store, record):
+        reading.set()
+        assert release.wait(5)
+        return read_original(store, record)
+
+    def restic(root, *args, timeout=None):
+        assert (root / "objects" / before.sha256).read_bytes() == b"before" * 50_000
+        assert json.loads((root / "files.jsonl").read_text())["meta"] == "{}"
+        return b'{"message_type":"summary","snapshot_id":"aaaaaaaa"}'
+
+    monkeypatch.setattr(backup, "_read_original", wait_then_read)
+    monkeypatch.setattr(backup, "_restic", restic)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        running = pool.submit(snapshot, source)
+        try:
+            assert reading.wait(5)
+            with pytest.raises(Conflict, match="already running"):
+                snapshot(writer)
+            rewrite = pool.submit(writer.lifecycle.compress, "example.txt", Compression.FAST)
+            assert rewrite.result(3).codec != before.codec
+            writer.set_metadata("example.txt", {"edited": "yes"}, before.sha256)
+            with writer._db.transaction() as c:
+                c.execute(garbage.update().where(garbage.c.space == writer._space).values(after=0))
+            assert writer.collect() == 0
+        finally:
+            release.set()
+        assert running.result(5) == "aaaaaaaa"
+    assert writer.collect() == 1
+
+
+def test_backup_cache_reuses_verified_data_and_bounds_staging(factory, tmp_path, monkeypatch):
+    source = factory()
+    data = b"first"
+    record = source.save("file", data)
+    work = tmp_path / "scratch"
+    stale = work / (".mcs-backup-stage-" + source._space + "-" + "1" * 32 + "-abandoned")
+    stale.mkdir(parents=True)
+    (stale / "payload").write_bytes(data)
+    options = BackupOptions(work, cache_bytes=len(data), max_stage_bytes=len(data))
+    cache = work / (".mcs-backup-cache-" + source._space)
+    reads = []
+    read_original = backup._read_original
+
+    def counted(store, record):
+        reads.append(record.info.sha256)
+        return read_original(store, record)
+
+    def restic(root, *args, timeout=None):
+        staged = root / "objects" / record.sha256
+        assert staged.read_bytes() == data
+        assert staged.samefile(cache / record.sha256)
+        return b'{"message_type":"summary","snapshot_id":"aaaaaaaa"}'
+
+    monkeypatch.setattr(backup, "_read_original", counted)
+    monkeypatch.setattr(backup, "_restic", restic)
+    monkeypatch.setattr(Objects, "link_raw", lambda *_: False)
+    for _ in range(2):
+        assert snapshot(source, options=options) == "aaaaaaaa"
+    assert not stale.exists()
+    assert reads == [record.sha256]
+    (cache / record.sha256).write_bytes(b"wrong")
+    assert snapshot(source, options=options) == "aaaaaaaa"
+    assert reads == [record.sha256, record.sha256]
+    source.save("oversize", b"much larger")
+    with pytest.raises(StorageError, match="staging limit"):
+        snapshot(source, options=options)
+    assert reads == [record.sha256, record.sha256]
+
+
+def test_raw_snapshot_shares_the_verified_local_inode(factory, tmp_path, monkeypatch):
+    store = factory()
+    item = store.save("file", b"bytes", compression=Compression.NONE)
+    original = next((tmp_path / "objects" / store._space).iterdir())
+
+    def restic(root, *args, timeout=None):
+        assert (root / "objects" / item.sha256).samefile(original)
+        return b'{"message_type":"summary","snapshot_id":"aaaaaaaa"}'
+
+    monkeypatch.setattr(backup, "_restic", restic)
+    assert snapshot(store) == "aaaaaaaa"
+
+
+@pytest.mark.skipif(shutil.which("restic") is None, reason="Restic CLI is optional")
+def test_backup_policy_retries_verification_and_keeps_only_the_last_snapshot(
+    factory,
+    tmp_path,
+    monkeypatch,
+):
+    for name in list(os.environ):
+        if name.startswith("RESTIC_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("RESTIC_REPOSITORY", str(tmp_path / "repo"))
+    monkeypatch.setenv("RESTIC_PASSWORD", os.urandom(24).hex())
+    monkeypatch.setenv("RESTIC_CACHE_DIR", str(tmp_path / "cache"))
+    subprocess.run(["restic", "init"], check=True, capture_output=True)
+
+    source = factory()
+    first = source.save("hello", b"before")
+    options = BackupOptions(work_dir=tmp_path / "scratch", restic_timeout_seconds=45)
+    old = snapshot(source, options=options)
+    source.save("hello", b"after", replace_sha256=first.sha256)
+    policy = BackupPolicy(
+        60, keep_last=1, verify_interval_seconds=86400, retry_seconds=1, options=options
+    )
+    verify = backup_jobs._verify_recovery
+
+    def failed(*args, **kwargs):
+        raise StorageError("hidden provider details")
+
+    monkeypatch.setattr(backup_jobs, "_verify_recovery", failed)
+    with pytest.raises(StorageError, match="restore_test"):
+        run_backup_if_due(source, policy)
+    status = backup_status(source)
+    assert status.state == BackupState.FAILED and status.error == "StorageError"
+    assert status.last_success_at is None and status.pending_snapshot_id
+    before_retry = list_snapshots(source)
+    assert len(before_retry.entries) == 2
+    assert any(item.id.startswith(old) for item in before_retry.entries)
+
+    monkeypatch.setattr(backup_jobs, "_verify_recovery", verify)
+    monkeypatch.setattr(backup_jobs, "time", SimpleNamespace(time=lambda: status.retry_at))
+    done = run_backup_if_due(source, policy)
+    assert done.state == BackupState.SUCCEEDED and done.pending_snapshot_id is None
+    assert done.last_snapshot_id == status.pending_snapshot_id == done.last_verified_snapshot_id
+    assert len(list_snapshots(source).entries) == 1
+    assert run_backup_if_due(source, policy) == done
+
+    assert done.last_success_at is not None
+    due = done.last_success_at + policy.interval_seconds + 1
+    monkeypatch.setattr(backup_jobs, "time", SimpleNamespace(time=lambda: due))
+    next_run = run_backup_if_due(source, policy)
+    assert next_run.last_snapshot_id != done.last_snapshot_id
+    assert next_run.last_snapshot_id == next_run.last_verified_snapshot_id
+    assert len(list_snapshots(source).entries) == 1
 
 
 @pytest.mark.skipif(shutil.which("restic") is None, reason="Restic CLI is optional")
@@ -61,7 +225,6 @@ def test_recover_two_versions_and_retry(tmp_path, monkeypatch, db_url):
 def test_v1_snapshot_and_atomic_recovery(tmp_path, monkeypatch):
     import hashlib
     import json
-    from pathlib import Path
 
     from mcp_storage import backup
     from mcp_storage.model import QuotaExceeded

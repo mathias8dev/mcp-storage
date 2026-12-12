@@ -103,6 +103,30 @@ def test_cache_eviction_repair_and_stream_bypass(factory, cloud, tmp_path, monke
     assert store.clear_cache() == 2 and store.clear_cache() == 0
 
 
+def test_backup_reuses_an_unchanged_cloud_original(factory, cloud, tmp_path, monkeypatch):
+    from mcp_storage import backup
+    from mcp_storage.backup import BackupOptions, snapshot
+    from mcp_storage.payload import Objects
+
+    store = factory(s3=cloud[0])
+    data = b"private test transcript" * 100
+    saved = store.save("transcript", data)
+    options = BackupOptions(work_dir=tmp_path / "scratch", cache_bytes=len(data))
+
+    def restic(root, *args, timeout=None):
+        assert (root / "objects" / saved.sha256).read_bytes() == data
+        return b'{"message_type":"summary","snapshot_id":"aaaaaaaa"}'
+
+    monkeypatch.setattr(backup, "_restic", restic)
+    snapshot(store, options=options)
+
+    def unavailable(*args):
+        raise AssertionError("Should reuse a verified cached original")
+
+    monkeypatch.setattr(Objects, "stream", unavailable)
+    assert snapshot(store, options=options) == "aaaaaaaa"
+
+
 def test_hybrid_lifecycle_and_versioned_cleanup(factory, cloud, tmp_path, monkeypatch):
     import time
 

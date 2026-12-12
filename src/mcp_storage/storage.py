@@ -403,6 +403,8 @@ class Storage:
         for key in keys:
             try:
                 with self._db.transaction() as c:
+                    if self._db.backup_reading(c):
+                        break
                     row = c.execute(sa.select(garbage).where(due, garbage.c.key == key)).first()
                     if row is None:
                         continue

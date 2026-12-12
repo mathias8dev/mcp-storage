@@ -2,16 +2,25 @@
 
 import hashlib
 import json
+import logging
 import re
+import shutil
 import subprocess
 import tempfile
+import time
 from collections.abc import Iterator
-from dataclasses import asdict, dataclass
+from contextlib import closing, contextmanager
+from dataclasses import asdict, dataclass, replace
+from functools import partial
 from pathlib import Path
+from threading import Event, Thread
 from uuid import uuid4
 
 import sqlalchemy as sa
+from sqlalchemy.engine import Connection
 
+from .backup_work import BackupOptions as BackupOptions
+from .backup_work import SnapshotFiles
 from .catalog import Record, blobs, files, record
 from .model import (
     Codec,
@@ -27,21 +36,126 @@ from .model import (
     page_size,
 )
 from .payload import Block
-from .schema import folders, history
+from .schema import backup_leases, folders, history
 from .storage import Storage
 
+LOGGER = logging.getLogger(__name__)
 
-def _restic(work: Path, *args: str) -> bytes:
+
+def _restic(work: Path, *args: str, timeout: int | None = None) -> bytes:
     try:
         # The operator supplies RESTIC_REPOSITORY and credentials through the process environment.
         result = subprocess.run(
-            ["restic", *args], cwd=work, stdin=subprocess.DEVNULL, capture_output=True, check=True
+            ["restic", *args],
+            cwd=work,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=True,
+            timeout=timeout,
         )
     except FileNotFoundError:
         raise StorageError("Install Restic to use snapshots") from None
+    except subprocess.TimeoutExpired:
+        raise StorageError(f"Restic {args[0]} exceeded its configured time limit") from None
     except subprocess.CalledProcessError as e:
         raise StorageError(f"Restic {args[0]} failed with status {e.returncode}") from None
     return result.stdout
+
+
+_LEASE_SECONDS = 180
+
+
+class _BackupLease:
+    def __init__(self, storage: Storage):
+        self.db = storage._db
+        self.token = uuid4().hex
+        self.scope = backup_leases.c.space == storage._space
+        self.owned = sa.and_(self.scope, backup_leases.c.token == self.token)
+        self.stop = Event()
+        self.lost = Event()
+
+    def check(self) -> None:
+        if self.lost.is_set():
+            raise Conflict("The backup lease was lost. Retry the snapshot.")
+
+    def require_current(self, c: Connection) -> None:
+        self.check()
+        if (
+            c.scalar(
+                sa.select(backup_leases.c.expires).where(
+                    self.owned,
+                    backup_leases.c.expires > int(time.time()),
+                )
+            )
+            is None
+        ):
+            self.lost.set()
+            self.check()
+
+    def extend_locked(self, c: Connection) -> None:
+        # A caller holding the namespace lock since require_current may finish a long inventory.
+        c.execute(
+            backup_leases.update()
+            .where(self.owned)
+            .values(
+                expires=int(time.time()) + _LEASE_SECONDS,
+            )
+        )
+
+    def _renew(self, *, reading: bool | None = None) -> None:
+        with self.db.transaction() as c:
+            now = int(time.time())
+            update = backup_leases.update().where(self.owned, backup_leases.c.expires > now)
+            if reading is not None:
+                update = update.values(reading=reading)
+            if c.execute(update.values(expires=now + _LEASE_SECONDS)).rowcount != 1:
+                self.lost.set()
+                self.check()
+
+    def finish_reading(self) -> None:
+        self.check()
+        self._renew(reading=False)
+
+    def start_reading(self) -> None:
+        self.check()
+        self._renew(reading=True)
+
+    def _heartbeat(self) -> None:
+        while not self.stop.wait(_LEASE_SECONDS / 6):
+            try:
+                self._renew()
+            except Conflict:
+                return
+            except Exception as exc:
+                # The database may be briefly unavailable. Renewal still checks expiry.
+                LOGGER.warning("Backup lease renewal failed (%s), will retry", type(exc).__name__)
+
+    @contextmanager
+    def hold(self) -> Iterator["_BackupLease"]:
+        with self.db.transaction() as c:
+            now = int(time.time())
+            existing = c.scalar(sa.select(backup_leases.c.expires).where(self.scope))
+            if existing is not None and existing > now:
+                raise Conflict("A backup operation is already running for this namespace")
+            c.execute(backup_leases.delete().where(self.scope))
+            c.execute(
+                backup_leases.insert().values(
+                    space=self.db.space,
+                    token=self.token,
+                    expires=now + _LEASE_SECONDS,
+                    reading=False,
+                )
+            )
+        worker = Thread(target=self._heartbeat, name="mcp-storage-backup-lease", daemon=True)
+        try:
+            worker.start()
+            yield self
+        finally:
+            self.stop.set()
+            if worker.ident is not None:
+                worker.join()
+            with self.db.transaction() as c:
+                c.execute(backup_leases.delete().where(self.owned))
 
 
 @dataclass(frozen=True)
@@ -56,9 +170,18 @@ class Snapshots:
     next_cursor: str | None
 
 
-def _inventory(storage: Storage) -> Iterator[Snapshot]:
-    tag = "mcp-storage-" + storage._space
-    raw = _restic(storage._root, "snapshots", "--json", "--tag", tag)
+def _tag(storage: Storage) -> str:
+    return "mcp-storage-" + storage._space
+
+
+def _inventory(storage: Storage, timeout: int | None = None) -> Iterator[Snapshot]:
+    tag = _tag(storage)
+    args = ("snapshots", "--json", "--tag", tag)
+    raw = (
+        _restic(storage._root, *args)
+        if timeout is None
+        else _restic(storage._root, *args, timeout=timeout)
+    )
     for row in json.loads(raw) or []:
         if tag in row.get("tags", []) and re.fullmatch("[a-f0-9]{64}", row["id"]):
             yield Snapshot(row["id"], row["time"])
@@ -87,9 +210,7 @@ class Entry:
     created: int = 0
 
 
-def _write_snapshot(storage: Storage, folder: Path) -> None:
-    payload = folder / "objects"
-    payload.mkdir()
+def _write_inventory(storage: Storage, folder: Path, plan: Path, lease: _BackupLease) -> int:
     (folder / "format.json").write_text(json.dumps({"format": 2, "namespace": storage._space}))
     join = sa.and_(blobs.c.space == history.c.space, blobs.c.digest == history.c.digest)
     previous = (
@@ -103,11 +224,10 @@ def _write_snapshot(storage: Storage, folder: Path) -> None:
     with (
         (folder / "files.jsonl").open("w", encoding="utf-8") as manifest,
         (folder / "folders.jsonl").open("w", encoding="utf-8") as dirs,
-        storage._db.engine.connect() as c,
+        plan.open("w", encoding="utf-8") as objects,
+        storage._db.transaction() as c,
     ):
-        c.exec_driver_sql(
-            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ" if storage._db.pg else "BEGIN"
-        )
+        lease.require_current(c)
         children = (
             sa.select(folders.c.path)
             .where(folders.c.space == storage._space)
@@ -119,11 +239,6 @@ def _write_snapshot(storage: Storage, folder: Path) -> None:
             for row in c.execute(stmt.execution_options(yield_per=128)).mappings():
                 rec = record(row)
                 f = rec.info
-                target = payload / f.sha256
-                if not target.exists():
-                    with target.open("xb") as out:
-                        for chunk in storage._provider(rec).stream(rec):
-                            out.write(chunk)
                 item = Entry(
                     f.path,
                     f.sha256,
@@ -136,24 +251,101 @@ def _write_snapshot(storage: Storage, folder: Path) -> None:
                     row.get("created", 0),
                 )
                 manifest.write(json.dumps(asdict(item)) + "\n")
+        total = 0
+        selected = sa.select(blobs).where(blobs.c.space == storage._space)
+        for row in c.execute(selected.execution_options(yield_per=128)).mappings():
+            total += row["size"]
+            objects.write(json.dumps(dict(row)) + "\n")
+        lease.extend_locked(c)
+    return total
 
 
-def snapshot(storage: Storage) -> str:
-    """Save a consistent namespace listing plus one verified original per digest."""
-    storage._require(Permission.MANAGE, Permission.READ)
-    with tempfile.TemporaryDirectory(dir=storage._root) as tmp:
-        folder = Path(tmp)
-        _write_snapshot(storage, folder)
+def _read_original(storage: Storage, rec: Record) -> Iterator[bytes]:
+    return storage._provider(rec).stream(rec)
+
+
+@contextmanager
+def _working_directory(
+    storage: Storage, options: BackupOptions, lease: _BackupLease
+) -> Iterator[Path]:
+    work = options.root(storage._root)
+    prefix = ".mcs-backup-stage-" + storage._space + "-"
+    with storage._db.transaction() as c:
+        lease.require_current(c)
+        candidates = tuple(work.iterdir())
+    # A previous process can be killed before its TemporaryDirectory is removed.
+    # Only the current namespace lease can create or clean these working directories.
+    for path in candidates:
+        if (
+            path.name.startswith(prefix)
+            and re.fullmatch(r"[a-f0-9]{32}-[a-z0-9_]+", path.name[len(prefix) :])
+            and not path.is_symlink()
+            and path.is_dir()
+        ):
+            shutil.rmtree(path)
+    lease.check()
+    with tempfile.TemporaryDirectory(prefix=prefix + lease.token + "-", dir=work) as tmp:
+        yield Path(tmp)
+
+
+def _snapshot(storage: Storage, options: BackupOptions, lease: _BackupLease) -> str:
+    with _working_directory(storage, options, lease) as tmp:
+        folder = tmp / "snapshot"
+        payload = folder / "objects"
+        payload.mkdir(parents=True)
+        plan = tmp / "inventory.jsonl"
+        lease.start_reading()
+        total = _write_inventory(storage, folder, plan, lease)
+        options.check_stage_size(total)
+        cached = SnapshotFiles(tmp.parent, storage._space, options.cache_bytes)
+        with plan.open(encoding="utf-8") as objects:
+            for line in objects:
+                lease.check()
+                item = json.loads(line)
+                rec = Record(
+                    FileInfo(
+                        "",
+                        item["digest"],
+                        item["size"],
+                        item["stored_size"],
+                        Codec(item["codec"]),
+                        False,
+                        remote=item["remote"],
+                    ),
+                    item["key"],
+                )
+                target = payload / rec.info.sha256
+                cached.stage(
+                    target,
+                    rec.info.size,
+                    partial(_read_original, storage, rec),
+                    partial(storage._provider(rec).link_raw, rec, target),
+                )
+        lease.finish_reading()
         result = _restic(
-            folder, "backup", "--json", "--quiet", "--tag", "mcp-storage-" + storage._space, "."
+            folder,
+            "backup",
+            "--json",
+            "--quiet",
+            "--tag",
+            _tag(storage),
+            ".",
+            timeout=options.restic_timeout_seconds,
         )
-        for line in result.splitlines():
-            entry = json.loads(line)
+        for response_line in result.splitlines():
+            entry = json.loads(response_line)
             if entry.get("message_type") == "summary":
                 ident = entry.get("snapshot_id")
                 if isinstance(ident, str) and re.fullmatch("[a-f0-9]{8,64}", ident):
                     return ident
         raise StorageError("Restic did not confirm a snapshot identifier")
+
+
+def snapshot(storage: Storage, *, options: BackupOptions | None = None) -> str:
+    """Save a consistent namespace listing plus one verified original per digest."""
+    storage._require(Permission.MANAGE, Permission.READ)
+    with _BackupLease(storage).hold() as lease:
+        return _snapshot(storage, options or BackupOptions(), lease)
 
 
 def _entries(folder: Path, version: int) -> Iterator[Entry]:
@@ -314,20 +506,36 @@ def _publish(storage: Storage, folder: Path, pending: Path, version: int) -> int
     return count
 
 
-def restore_snapshot(storage: Storage, snapshot_id: str) -> int:
+def restore_snapshot(
+    storage: Storage, snapshot_id: str, *, options: BackupOptions | None = None
+) -> int:
     """Restore a consistent snapshot into a matching namespace without overwriting files."""
     storage._require(Permission.MANAGE, Permission.READ, Permission.WRITE)
     if not re.fullmatch("[a-f0-9]{8,64}", snapshot_id):
         raise Invalid("Expected an explicit Restic snapshot identifier")
-    matches = [s.id for s in _inventory(storage) if s.id.startswith(snapshot_id)]
+    timeout = options.restic_timeout_seconds if options else None
+    work = options.root(storage._root) if options else storage._root
+    matches = [s.id for s in _inventory(storage, timeout) if s.id.startswith(snapshot_id)]
     if len(matches) != 1:
         raise Conflict("Snapshot unavailable or ambiguous for this namespace")
     with (
-        tempfile.TemporaryDirectory(dir=storage._root) as tmp,
-        tempfile.TemporaryDirectory(dir=storage._root) as staging,
+        tempfile.TemporaryDirectory(dir=work) as tmp,
+        tempfile.TemporaryDirectory(dir=work) as staging,
     ):
         folder = Path(tmp)
-        _restic(folder, "restore", matches[0], "--quiet", "--target", str(folder))
+        if options is not None:
+            stats = _restic(
+                folder, "stats", "--json", "--mode", "restore-size", matches[0], timeout=timeout
+            )
+            size = int(json.loads(stats)["total_size"])
+            options.check_stage_size(size)
+            if shutil.disk_usage(folder).free < size:
+                raise StorageError("Insufficient free space on the restore working volume")
+        args = ("restore", matches[0], "--quiet", "--target", str(folder))
+        if timeout is None:
+            _restic(folder, *args)
+        else:
+            _restic(folder, *args, timeout=timeout)
         for name in ("format.json", "files.jsonl"):
             if (folder / name).is_symlink() or not (folder / name).is_file():
                 raise IntegrityError("Invalid snapshot manifest")
@@ -344,3 +552,24 @@ def restore_snapshot(storage: Storage, snapshot_id: str) -> int:
             raise IntegrityError("Invalid snapshot directory")
         _prepare(storage, folder, Path(staging), version)
         return _publish(storage, folder, Path(staging), version)
+
+
+def _verify_recovery(
+    storage: Storage, snapshot_id: str, options: BackupOptions, lease: _BackupLease
+) -> int:
+    with (
+        _working_directory(storage, options, lease) as tmp,
+        closing(Storage(tmp / "catalog", namespace=storage._space)) as target,
+    ):
+        return restore_snapshot(
+            target, snapshot_id, options=replace(options, work_dir=tmp / "restore")
+        )
+
+
+def verify_recovery(
+    storage: Storage, snapshot_id: str, *, options: BackupOptions | None = None
+) -> int:
+    """Restore one snapshot to an empty disposable catalog and verify every original."""
+    storage._require(Permission.MANAGE, Permission.READ)
+    with _BackupLease(storage).hold() as lease:
+        return _verify_recovery(storage, snapshot_id, options or BackupOptions(), lease)

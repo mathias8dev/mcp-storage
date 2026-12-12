@@ -23,7 +23,7 @@ from .model import (
     logical,
     metadata_json,
 )
-from .schema import folders, history, policy, shares
+from .schema import backup_leases, folders, history, policy, shares
 
 schema = sa.MetaData()
 spaces = sa.Table(
@@ -233,6 +233,17 @@ class Catalog:
         stmt = garbage.delete().where(garbage.c.space == self.space, garbage.c.key == key)
         if c.execute(stmt).rowcount != 1:
             raise Conflict("Upload expired, retry the operation")
+
+    def backup_reading(self, c: Connection) -> bool:
+        return (
+            c.scalar(
+                sa.select(backup_leases.c.reading).where(
+                    backup_leases.c.space == self.space,
+                    backup_leases.c.expires > int(time.time()),
+                )
+            )
+            is True
+        )
 
     def attach(
         self,

@@ -124,7 +124,68 @@ recovered = Storage("./recovered", namespace="studio")
 restore_snapshot(recovered, snapshot_id)
 ```
 
-Snapshots stage one verified original per digest plus the namespace's live names, archive flags, metadata, explicit folders, trash and version history. Budget scratch space accordingly. Restore only from a trusted repository, with writers stopped, into an empty namespace with the same name. The catalog is published in one transaction. Repeating an identical recovery is safe. Divergent destinations are rejected. V1 snapshots retain their original file and archive information. Configure quotas, storage placement, credentials and transient links separately. Use Restic for snapshot retention and repository integrity checks.
+Snapshots contain one verified original per digest plus the namespace's live names,
+archive flags, metadata, explicit folders, trash and version history. A short
+catalog transaction captures that inventory. A renewable lease delays physical
+collection and replacement cleanup in the namespace until staging completes.
+Run the same upgraded SDK on all writers sharing the catalog before scheduling
+backups. Both SQLite and PostgreSQL create the backup tables on opening the catalog.
+
+Restore from a trusted repository into an empty namespace with the same name,
+with its writers stopped. The catalog is published in one transaction. Repeating
+an identical recovery is safe. V1 snapshots retain their original file and
+archive information. Configure quota, storage placement and credentials on the
+recovery host. Protect workspace files outside the catalog and application
+databases with their own backup jobs.
+
+#### Scheduled snapshots
+
+`run_backup_if_due` is an operator entry point for a timer. `run_backup_loop`
+uses the same policy in a supervised process. Each namespace has a durable
+schedule result available through `backup_status(store)`. Monitor
+`last_success_at`, `state` and `phase` and alert when a successful run is overdue.
+
+```python
+from pathlib import Path
+
+from mcp_storage.backup import BackupOptions
+from mcp_storage.backup_jobs import BackupPolicy, run_backup_if_due
+
+policy = BackupPolicy(
+    interval_seconds=86400,
+    keep_last=7,
+    verify_interval_seconds=604800,
+    options=BackupOptions(
+        work_dir=Path("/backup-scratch/studio"),
+        cache_bytes=20 * 1024**3,
+        max_stage_bytes=200 * 1024**3,
+        restic_timeout_seconds=3600,
+    ),
+)
+status = run_backup_if_due(store, policy)
+```
+
+Schedule the process with `READ` and `MANAGE` permissions. Retention and
+repository pruning also require `DELETE`. Supply a separate Restic repository
+and credentials through the operator environment. Use a distinct namespace
+for each backup policy in a shared repository.
+
+- Set `keep_last=1` for one recovery point, a higher count for multiple points,
+  or leave it unset to manage retention externally. A failed restore test holds
+  retention and is retried against the saved snapshot. With
+  `prune_interval_seconds` set, assign repository-wide pruning to one schedule per
+  repository. Pruning locks the repository and can be timed separately.
+- `verify_interval_seconds` schedules a full restore into a disposable local
+  catalog, starting with the first backup. Retention also triggers a restore
+  test before removing the last tested snapshot. `verify_recovery(store, snapshot_id)`
+  can run the same check on demand. Allow room for the restored originals and
+  the test catalog's objects on the working volume.
+- Use a private `work_dir` for scratch data. The optional byte-bounded cache
+  verifies SHA-256 before reusing an unchanged original and links it into the
+  snapshot without another disk copy. Raw local originals on the same filesystem
+  can also be linked. New compressed or remote originals still need whole-object
+  staging. Restic deduplicates blocks in the repository. The staging limit counts
+  the logical bytes of all distinct originals, including history and trash.
 
 ## Development
 

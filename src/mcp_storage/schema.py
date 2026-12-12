@@ -26,6 +26,13 @@ blocks = table(
     sa.Column("hash", sa.String(64), nullable=False),
 )
 folders = table("folders", sa.Column("path", sa.String(1024), primary_key=True))
+backup_leases = table(
+    "backup_leases",
+    sa.Column("token", sa.String(32), nullable=False),
+    sa.Column("expires", sa.BigInteger, nullable=False),
+    sa.Column("reading", sa.Boolean, nullable=False),
+)
+backup_status = table("backup_status", sa.Column("payload", sa.Text, nullable=False))
 history = table(
     "history",
     ident(),

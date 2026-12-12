@@ -1,5 +1,6 @@
 """Stage bounded streams, then encode and verify immutable objects."""
 
+import errno
 import hashlib
 import lzma
 import os
@@ -120,9 +121,11 @@ def _decoded(source: opendal.file.File, codec: Codec) -> Iterator[Reader]:
 class Objects:
     def __init__(self, root: Path, space: str, s3: S3 | None):
         self.cloud = s3 is not None
+        self._directory: Path | None = None
         if s3 is None:
             base = root / "objects" / space
             base.mkdir(parents=True, exist_ok=True, mode=0o700)
+            self._directory = base
             self.identity = "fs:" + str(base.resolve())
             self.op = opendal.Operator("fs", root=str(base))
         else:
@@ -147,6 +150,26 @@ class Objects:
         # Verify the durable representation, including decompression, before making it visible.
         for _ in self.stream(rec):
             pass
+
+    def link_raw(self, rec: Record, target: Path) -> bool:
+        """Link an immutable local original on the same filesystem and verify its bytes."""
+        if self._directory is None or rec.info.codec != Codec.RAW:
+            return False
+        try:
+            os.link(self._directory / rec.key, target, follow_symlinks=False)
+        except OSError as exc:
+            if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP):
+                raise
+            return False
+        if target.is_symlink():
+            raise IntegrityError("Invalid local backup object")
+        with target.open("rb") as stream:
+            if (
+                target.stat().st_size != rec.info.size
+                or hashlib.file_digest(stream, "sha256").hexdigest() != rec.info.sha256
+            ):
+                raise IntegrityError("Local backup object hash mismatch")
+        return True
 
     def stream(self, rec: Record) -> Generator[bytes]:
         if self.op.stat(rec.key).content_length != rec.info.stored_size:

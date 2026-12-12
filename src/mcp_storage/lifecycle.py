@@ -154,7 +154,7 @@ class Lifecycle:
         if not f.remote:
             # Release only after the new catalog pointer has committed. GC can retry a crash.
             with db.transaction() as c:
-                if c.scalar(
+                if not db.backup_reading(c) and c.scalar(
                     sa.select(garbage.c.key).where(
                         garbage.c.space == s._space, garbage.c.key == rec.key
                     )
