@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import sqlalchemy as sa
 
+from .cache import Cache
 from .catalog import Catalog, Record, blobs, files, garbage
 from .model import (
     S3,
@@ -36,14 +37,18 @@ class Storage:
         namespace: str,
         s3: S3 | None = None,
         database_url: str | None = None,
+        cache_bytes: int = 0,
         permissions: Iterable[Permission] = tuple(Permission),
     ):
+        if cache_bytes < 0:
+            raise Invalid("Cache quota must be non-negative")
         self._permissions = frozenset(Permission(p) for p in permissions)
         self._space = namespace_name(namespace)
         self._root = Path(root).resolve()
         self._root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._objects = Objects(self._root, self._space, s3)
         self._db = Catalog(self._root, self._space, self._objects.identity, database_url)
+        self._cache = Cache(self._root, self._space, cache_bytes) if s3 and cache_bytes else None
 
     def close(self) -> None:
         self._db.engine.dispose()
@@ -131,9 +136,18 @@ class Storage:
             self._db.unlink(c, old)
         return self._db.attach(c, path, digest).info
 
+    def _stream(self, rec: Record) -> Iterator[bytes]:
+        if self._cache:
+            return self._cache.stream(rec, self._objects.stream)
+        return self._objects.stream(rec)
+
+    def clear_cache(self) -> int:
+        self._require(Permission.MANAGE)
+        return self._cache.evict() if self._cache else 0
+
     def iter_bytes(self, path: str) -> Iterator[bytes]:
         """Stream bytes. The final hash check runs when the iterator is exhausted."""
-        return self._objects.stream(self._record(path))
+        return self._stream(self._record(path))
 
     def read(self, path: str, *, offset: int = 0, length: int = MAX_RANGE) -> bytes:
         """Read a bounded slice. Partial reads cannot verify a whole-file digest."""
@@ -141,7 +155,7 @@ class Storage:
             raise Invalid("Expected a non-negative offset and length in 1–8388608")
         rec = self._record(path)
         if offset == 0 and length >= rec.info.size:
-            return b"".join(self._objects.stream(rec))
+            return b"".join(self._stream(rec))
         if offset >= rec.info.size:
             return b""
         return self._objects.part(rec, offset, min(length, rec.info.size - offset))
@@ -150,7 +164,7 @@ class Storage:
         """Atomically publish a verified download at a host-selected, unused path."""
         rec = self._record(path)
         with tempfile.NamedTemporaryFile(dir=destination.parent) as temp:
-            for chunk in self._objects.stream(rec):
+            for chunk in self._stream(rec):
                 temp.write(chunk)
             temp.flush()
             os.fsync(temp.fileno())
@@ -218,6 +232,8 @@ class Storage:
                 if key is None:
                     break
                 self._objects.remove(key)
+                if self._cache:
+                    self._cache.evict(key)
                 self._db.dequeue(c, key)
                 count += 1
         return count

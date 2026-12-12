@@ -1,5 +1,7 @@
 import os
+import socket
 from urllib.parse import parse_qs, urlparse
+from uuid import uuid4
 
 import boto3
 import httpx
@@ -11,12 +13,15 @@ from mcp_storage import S3, Codec, Compression, Invalid
 
 @pytest.fixture
 def cloud():
+    # Fail immediately if a restricted runner cannot create a loopback socket.
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
     server = ThreadedMotoServer(ip_address="127.0.0.1", port=0, verbose=False)
     server.start()
     try:
         _, port = server.get_host_and_port()
         endpoint = f"http://127.0.0.1:{port}"
-        provider = S3("testing", "us-east-1", endpoint, "test", "test")
+        provider = S3("test-" + uuid4().hex, "us-east-1", endpoint, "test", "test")
         client = boto3.client(
             "s3",
             endpoint_url=endpoint,
@@ -52,3 +57,29 @@ def test_multipart_download_range_and_signature(factory, cloud):
     assert store.read("log") == text
     with pytest.raises(Invalid):
         store.signed_url("log")
+
+
+def test_cache_eviction_repair_and_stream_bypass(factory, cloud, tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+
+    from mcp_storage.payload import Objects
+
+    store = factory(s3=cloud[0], cache_bytes=8)
+    for key in ["one", "two", "foo", "muchlarger"]:
+        store.save(key, key.encode())
+    fetch = Objects.stream
+    requests = []
+
+    def count(self, rec):
+        requests.append(rec.info.path)
+        yield from fetch(self, rec)
+
+    monkeypatch.setattr(Objects, "stream", count)
+    for key in ["one", "two", "one", "foo", "two", "muchlarger", "muchlarger"]:
+        assert store.read(key) == key.encode()
+    assert requests == ["one", "two", "foo", "two", "muchlarger", "muchlarger"]
+    with closing(sqlite3.connect(next(tmp_path.glob("cache-*.sqlite3")))) as db, db:
+        db.execute("UPDATE cache SET data=zeroblob(3)")
+    assert store.read("two") == b"two" and requests[-1] == "two"
+    assert store.clear_cache() == 2 and store.clear_cache() == 0
