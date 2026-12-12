@@ -14,8 +14,10 @@ from .model import (
     Permission,
     StorageError,
 )
+from .storage import Storage
 
 __all__ = [
+    "Storage",
     "Codec",
     "Compression",
     "Conflict",

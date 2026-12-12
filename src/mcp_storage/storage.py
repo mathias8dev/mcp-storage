@@ -1,0 +1,223 @@
+"""Application operations shared by Python callers and the optional MCP adapter."""
+
+import io
+import os
+import tempfile
+import time
+from collections.abc import Iterable, Iterator
+from pathlib import Path
+from uuid import uuid4
+
+import sqlalchemy as sa
+
+from .catalog import Catalog, Record, blobs, files, garbage
+from .model import (
+    S3,
+    Compression,
+    Conflict,
+    FileInfo,
+    Forbidden,
+    Invalid,
+    Page,
+    Permission,
+    logical,
+    namespace_name,
+)
+from .payload import MAX_RANGE, Objects, Reader, encode, stage
+
+
+class Storage:
+    """One trusted host-selected namespace, provider, catalog and permission set."""
+
+    def __init__(
+        self,
+        root: str | Path,
+        *,
+        namespace: str,
+        s3: S3 | None = None,
+        database_url: str | None = None,
+        permissions: Iterable[Permission] = tuple(Permission),
+    ):
+        self._permissions = frozenset(Permission(p) for p in permissions)
+        self._space = namespace_name(namespace)
+        self._root = Path(root).resolve()
+        self._root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._objects = Objects(self._root, self._space, s3)
+        self._db = Catalog(self._root, self._space, self._objects.identity, database_url)
+
+    def close(self) -> None:
+        self._db.engine.dispose()
+
+    def _require(self, *needed: Permission) -> None:
+        if not self._permissions.issuperset(needed):
+            raise Forbidden("Operation is not permitted")
+
+    def _record(self, path: str) -> Record:
+        self._require(Permission.READ)
+        with self._db.engine.connect() as c:
+            return self._db.lookup(c, path)
+
+    def stat(self, path: str) -> FileInfo:
+        return self._record(path).info
+
+    def list_files(
+        self,
+        directory: str = "",
+        *,
+        search: str | None = None,
+        archived: bool = False,
+        cursor: str | None = None,
+        limit: int = 100,
+    ) -> Page:
+        """Browse immediate children or recursively search for a literal substring."""
+        self._require(Permission.READ)
+        return self._db.page(directory, search, archived, cursor, limit)
+
+    def save(
+        self,
+        path: str,
+        source: bytes | Reader,
+        *,
+        compression: Compression = Compression.AUTO,
+        replace_sha256: str | None = None,
+    ) -> FileInfo:
+        """Create a file, or replace it atomically if its previous digest still matches."""
+        self._require(Permission.WRITE)
+        if replace_sha256 is not None:
+            self._require(Permission.DELETE, Permission.READ)
+        logical(path)
+        policy = Compression(compression)
+        with tempfile.TemporaryFile(dir=self._root) as raw:
+            digest, size = stage(io.BytesIO(source) if isinstance(source, bytes) else source, raw)
+            key = uuid4().hex
+            with self._db.transaction() as c:
+                self._destination(c, path, replace_sha256)
+                if self._db.find_blob(c, digest) is not None:
+                    return self._link(c, path, digest, replace_sha256)
+                self._db.queue(c, key, 86400)
+            # Transfer outside the writer lock. A lost race leaves only a reclaimable object.
+            with encode(raw, size, policy, self._root) as (encoded, codec, length):
+                rec = Record(FileInfo(path, digest, size, length, codec, False), key)
+                self._objects.upload(rec, encoded)
+            with self._db.transaction() as c:
+                self._destination(c, path, replace_sha256)
+                if self._db.find_blob(c, digest) is None:
+                    self._db.dequeue(c, key)
+                    c.execute(
+                        blobs.insert().values(
+                            space=self._space,
+                            digest=digest,
+                            key=key,
+                            size=size,
+                            stored_size=length,
+                            codec=codec.value,
+                        )
+                    )
+                return self._link(c, path, digest, replace_sha256)
+
+    def _destination(self, c: sa.Connection, path: str, previous: str | None) -> None:
+        if previous is None:
+            self._db.check_slot(c, path)
+        else:
+            current = self._db.lookup(c, path).info
+            if current.sha256 != previous or current.archived:
+                raise Conflict("Replacement requires the current active digest")
+
+    def _link(self, c: sa.Connection, path: str, digest: str, previous: str | None) -> FileInfo:
+        if previous is not None:
+            old = self._db.lookup(c, path).info
+            if previous == digest:
+                return old
+            self._db.unlink(c, old)
+        return self._db.attach(c, path, digest).info
+
+    def iter_bytes(self, path: str) -> Iterator[bytes]:
+        """Stream bytes. The final hash check runs when the iterator is exhausted."""
+        return self._objects.stream(self._record(path))
+
+    def read(self, path: str, *, offset: int = 0, length: int = MAX_RANGE) -> bytes:
+        """Read a bounded slice. Partial reads cannot verify a whole-file digest."""
+        if offset < 0 or not 1 <= length <= MAX_RANGE:
+            raise Invalid("Expected a non-negative offset and length in 1–8388608")
+        rec = self._record(path)
+        if offset == 0 and length >= rec.info.size:
+            return b"".join(self._objects.stream(rec))
+        if offset >= rec.info.size:
+            return b""
+        return self._objects.part(rec, offset, min(length, rec.info.size - offset))
+
+    def download(self, path: str, destination: Path) -> FileInfo:
+        """Atomically publish a verified download at a host-selected, unused path."""
+        rec = self._record(path)
+        with tempfile.NamedTemporaryFile(dir=destination.parent) as temp:
+            for chunk in self._objects.stream(rec):
+                temp.write(chunk)
+            temp.flush()
+            os.fsync(temp.fileno())
+            os.link(temp.name, destination)
+        return rec.info
+
+    def signed_url(self, path: str, seconds: int = 300) -> str:
+        self._require(Permission.SHARE)
+        return self._objects.signed_url(self._record(path), seconds)
+
+    def copy(self, path: str, destination: str) -> FileInfo:
+        self._require(Permission.READ, Permission.WRITE)
+        with self._db.transaction() as c:
+            src = self._db.lookup(c, path).info
+            self._db.check_slot(c, destination)
+            return self._db.attach(c, destination, src.sha256, src.archived).info
+
+    def rename(self, path: str, destination: str) -> FileInfo:
+        self._require(Permission.READ, Permission.WRITE, Permission.DELETE)
+        with self._db.transaction() as c:
+            self._db.lookup(c, path)
+            self._db.check_slot(c, destination)
+            c.execute(
+                files.update().where(self._db.scoped, files.c.path == path).values(path=destination)
+            )
+            return self._db.lookup(c, destination).info
+
+    def archive(self, path: str) -> FileInfo:
+        return self._set_archived(path, True)
+
+    def restore(self, path: str) -> FileInfo:
+        return self._set_archived(path, False)
+
+    def _set_archived(self, path: str, value: bool) -> FileInfo:
+        self._require(Permission.READ, Permission.WRITE)
+        with self._db.transaction() as c:
+            self._db.lookup(c, path)
+            c.execute(
+                files.update().where(self._db.scoped, files.c.path == path).values(archived=value)
+            )
+            return self._db.lookup(c, path).info
+
+    def delete(self, path: str, *, expected_sha256: str) -> None:
+        self._require(Permission.DELETE)
+        with self._db.transaction() as c:
+            src = self._db.lookup(c, path).info
+            if src.sha256 != expected_sha256:
+                raise Conflict("File changed before deletion")
+            self._db.unlink(c, src)
+
+    def collect(self, limit: int = 100) -> int:
+        """Reap expired uploads and unreferenced objects. Failed deletes remain retryable."""
+        self._require(Permission.MANAGE)
+        if not 1 <= limit <= 500:
+            raise Invalid("Batch size must be 1–500")
+        count = 0
+        for _ in range(limit):
+            with self._db.transaction() as c:
+                key = c.scalar(
+                    sa.select(garbage.c.key)
+                    .where(garbage.c.space == self._space, garbage.c.after <= int(time.time()))
+                    .order_by(garbage.c.after)
+                    .limit(1)
+                )
+                if key is None:
+                    break
+                self._objects.remove(key)
+                self._db.dequeue(c, key)
+                count += 1
+        return count
