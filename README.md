@@ -134,3 +134,70 @@ mise run check
 ```
 
 The gate runs Ruff, strict mypy, pytest and the package build. Tests use synthetic data, temporary roots, in-memory MCP sessions and a loopback S3 emulator. Install Restic to run recovery tests. Set `MCS_TEST_POSTGRES` to a **disposable** PostgreSQL database to repeat the contract suite on both engines. CI includes both. No production credentials are needed.
+
+## Optional File Manager
+
+The File Manager uses React Finder for its paginated explorer. It calls the storage tools
+registered by the host and uses the same catalog and permissions. Its HTML bundle runs
+as a same-origin web page or as an MCP Apps resource. Build it from this repository
+with Node.js 24 and Python 3.12 or later.
+
+```sh
+npm ci --prefix ui
+npm run --prefix ui build
+uv run --locked --extra mcp python examples/file_manager.py --demo
+```
+
+Open [the local demo](http://127.0.0.1:8120/storage). The sample files live in a
+temporary namespace for that process. The demo binds to loopback. Omit
+`--demo` and use `--root` for a persistent local workspace.
+
+To integrate the explorer, copy `ui/dist/file-manager.html` into the application's
+image and register it after the storage tools, using the same prefix.
+
+```python
+from pathlib import Path
+
+from mcp_storage.file_manager import register_file_manager
+
+register_file_manager(
+    app,
+    Path("/app/file-manager.html"),
+    prefix="storage_",
+    browser_path="/storage",
+)
+```
+
+The bundle is self-contained. Node.js is needed only during its build. The host
+must protect the MCP endpoint for browser requests, for example with same-origin
+session authentication. The HTML route serves a static shell and the browser client
+uses its own origin to call MCP. Omit `browser_path` to expose only the MCP Apps
+entry point. In a compatible MCP Apps host, invoke `storage_open_file_manager`.
+Pass `meta=` with the host's OAuth tool metadata when needed. Maintenance deployments
+currently forward only the MCP endpoint for ordinary children, so browser access
+via that gateway requires web routing and browser authentication.
+
+Enable the file, directory, transfer, versioning and sharing groups as appropriate.
+The manager offers list and grid views, catalog search, file and directory
+management, verified transfers, trash, versions and revocable cloud links when the
+underlying tools are available. Uploads can be resumed with the upload ID and the
+original file. To allow direct B2 uploads, register the B2 origin in
+`connect_domains` and configure CORS on the bucket for the browser or widget origin.
+Use signed links for large cloud downloads. Buffered downloads are limited to
+32 MiB. A browser supporting the File System Access API can stream larger local
+downloads. Preview support is limited to bounded image, audio, video and text files.
+
+Right-click a file, folder or the folder background in list or grid view to open
+its context menu. Shift+F10 or the Menu key opens the same menu from a focused
+item. The menu shows the actions available to the registration and applies
+selection actions to all selected items when opened on one of them.
+
+Open **Keyboard shortcuts** with the question mark button in the header or press
+`?`. Common shortcuts include `F2` for rename, `Ctrl/⌘+C` / `X` / `V` for the
+file manager clipboard, `Delete` for the trash confirmation, `Ctrl/⌘+F` for search,
+and `Alt+Shift+N` for a new folder. `Ctrl/⌘+A` selects items on loaded pages.
+Text fields keep their editing shortcuts.
+
+To run the browser tests, build the bundle, install Chromium with Playwright and
+run `npm --prefix ui test`. Tests use a disposable loopback MCP and also exercise
+the MCP Apps bridge in a sandboxed iframe.

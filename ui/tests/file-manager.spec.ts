@@ -1,0 +1,283 @@
+import { expect, test } from "@playwright/test";
+import { readFile } from "node:fs/promises";
+
+test("navigate, create, preview, download, trash and recover files", async ({ page }) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", error => pageErrors.push(error.message));
+  await page.goto("/storage");
+  const browser = page.getByRole("grid", { name: "Files and folders" });
+  await expect(browser.getByText("Projects", { exact: true })).toBeVisible();
+  await browser.getByText("Projects", { exact: true }).dblclick();
+  await expect(browser.getByText("brief.md")).toBeVisible();
+  await page.getByRole("button", { name: "New folder", exact: true }).click();
+  await page.getByRole("textbox", { name: "Folder name" }).fill("Edits");
+  await page.getByRole("button", { name: "Create", exact: true }).click();
+  await expect(browser.getByText("Edits", { exact: true })).toBeVisible();
+  await browser.getByText("brief.md").click();
+  const details = page.getByRole("complementary", { name: "File details" });
+  await details.getByRole("button", { name: "Preview", exact: true }).click();
+  await expect(details.getByText(/Review the final exports/)).toBeVisible();
+  const completed = page.waitForEvent("download");
+  await details.getByRole("button", { name: "Download", exact: true }).click();
+  const download = await completed;
+  expect(download.suggestedFilename()).toBe("brief.md");
+  expect(await readFile(await download.path(), "utf8")).toContain("Production brief");
+  await page.getByRole("button", { name: "Rename", exact: true }).click();
+  const rename = browser.getByRole("textbox", { name: "New name" });
+  await rename.fill("Production.md");
+  await rename.press("Enter");
+  await expect(browser.getByText("Production.md", { exact: true })).toBeVisible();
+  await browser.getByText("Production.md", { exact: true }).click();
+  await page.getByRole("button", { name: "Move to trash", exact: true }).click();
+  await page.getByRole("button", { name: "Confirm", exact: true }).click();
+  await expect(browser.getByText("Production.md", { exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "Trash", exact: true }).click();
+  await expect(page.getByText("Projects/Production.md", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Restore", exact: true }).click();
+  await page.getByRole("button", { name: "Confirm", exact: true }).click();
+  await expect(page.getByText("Trash is empty")).toBeVisible();
+  await page.getByRole("navigation", { name: "Storage views" }).getByRole("button", { name: "Files", exact: true }).click();
+  await expect(browser.getByText("Production.md", { exact: true })).toBeVisible();
+  expect(pageErrors).toEqual([]);
+});
+
+test("search the catalog and upload a file in multiple verified parts", async ({ page }) => {
+  await page.goto("/storage");
+  const browser = page.getByRole("grid", { name: "Files and folders" });
+  await expect(browser.getByText("Notes.txt", { exact: true })).toBeVisible();
+  await page.getByRole("searchbox", { name: "Search files" }).or(page.getByRole("textbox", { name: "Search files" })).fill("example");
+  await expect(page.getByRole("region", { name: "Search results" }).getByText("/Reference/example.csv")).toBeVisible();
+  await page.getByRole("button", { name: "Clear search", exact: true }).click();
+  const payload = Buffer.alloc(290_000, "a");
+  await page.locator('input[type="file"]').setInputFiles({ name: "multi-part.dat", mimeType: "application/octet-stream", buffer: payload });
+  await expect(page.getByText("Upload complete")).toBeVisible();
+  await expect(browser.getByText("multi-part.dat", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Grid view", exact: true }).click();
+  await expect(browser.getByText("multi-part.dat", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "List view", exact: true }).click();
+
+  await browser.getByText("Notes.txt", { exact: true }).click();
+  const details = page.getByRole("complementary", { name: "File details" });
+  await details.getByRole("button", { name: "Versions", exact: true }).click();
+  await details.getByRole("button", { name: "Restore", exact: true }).click();
+  await details.getByRole("button", { name: "Confirm", exact: true }).click();
+  await browser.getByText("Notes.txt", { exact: true }).click();
+  await details.getByRole("button", { name: "Preview", exact: true }).click();
+  await expect(details.getByText("A first draft", { exact: true })).toBeVisible();
+});
+
+test("follows the server cursor and resumes an interrupted upload", async ({ page, request }) => {
+  const name = "resume.dat";
+  const data = Buffer.alloc(310_000, "r");
+  const { createHash } = await import("node:crypto");
+  const sha256 = createHash("sha256").update(data).digest("hex");
+  const headers = { Accept: "application/json, text/event-stream" };
+  let id = 0;
+  async function tool(name: string, args: Record<string, unknown>) {
+    const response = await request.post("/mcp", {
+      headers, data: { jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name, arguments: args } },
+    });
+    const envelope = await response.json();
+    expect(envelope.result?.isError).toBeFalsy();
+    return envelope.result.structuredContent;
+  }
+  for (let index = 0; index < 103; index++) {
+    await tool("storage_write_text", { path: "Pages/" + String(index).padStart(3, "0") + ".txt", text: "page" });
+  }
+  const transfer = await tool("storage_prepare_upload", { path: name, size: data.length, sha256 });
+  await tool("storage_upload_part", { upload_id: transfer.id, position: 0, data_base64: data.subarray(0, transfer.part_size).toString("base64") });
+
+  await page.goto("/storage");
+  const browser = page.getByRole("grid", { name: "Files and folders" });
+  await browser.getByText("Pages", { exact: true }).dblclick();
+  await expect(browser.getByText("000.txt", { exact: true })).toBeVisible();
+  expect(await browser.getByRole("row").count()).toBeLessThan(100);
+  await expect(browser.getByText("102.txt", { exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "Load more", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Load more", exact: true })).toHaveCount(0);
+  await browser.evaluate(element => { element.scrollTop = element.scrollHeight; });
+  await expect(browser.getByText("102.txt", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Parent folder", exact: true }).click();
+
+  const resent: number[] = [];
+  page.on("request", event => {
+    if (event.method() !== "POST" || !event.url().endsWith("/mcp")) return;
+    const body = event.postDataJSON();
+    if (body.params?.name === "storage_upload_part") resent.push(body.params.arguments.position);
+  });
+  await page.getByRole("button", { name: "Resume", exact: true }).click();
+  await page.getByRole("textbox", { name: "Upload ID", exact: true }).fill(transfer.id);
+  await page.locator('input[type="file"]').setInputFiles({ name, mimeType: "application/octet-stream", buffer: data });
+  await expect(page.getByText("Upload complete")).toBeVisible();
+  await expect(browser.getByText(name, { exact: true })).toBeVisible();
+  expect(resent).toEqual([1]);
+  expect((await tool("storage_file_info", { path: name })).sha256).toBe(sha256);
+});
+
+test("loads the same explorer through the MCP Apps iframe bridge", async ({ page, request }) => {
+  const headers = { Accept: "application/json, text/event-stream" };
+  async function mcp(method: string, params: Record<string, unknown>) {
+    const response = await request.post("/mcp", { headers, data: { jsonrpc: "2.0", id: 1, method, params } });
+    return (await response.json()).result;
+  }
+  const { tools } = await mcp("tools/list", {});
+  const opener = tools.find((tool: { name: string }) => tool.name === "storage_open_file_manager");
+  const manifest = await mcp("tools/call", { name: opener.name, arguments: {} });
+  const { contents } = await mcp("resources/read", { uri: opener._meta.ui.resourceUri });
+
+  await page.route("**/bridge-test", route => route.fulfill({
+    contentType: "text/html",
+    body: "<!doctype html><iframe title='File manager app' sandbox='allow-scripts' style='width:100%;height:800px'></iframe>",
+  }));
+  await page.exposeFunction("callStorageTool", (params: Record<string, unknown>) => mcp("tools/call", params));
+  await page.goto("/bridge-test");
+  await page.evaluate(({ html, manifest }) => {
+    const iframe = document.querySelector("iframe")!;
+    const host = { name: "Local MCP Apps harness", version: "1.0.0" };
+    const storage = window as Window & { callStorageTool?: (params: unknown) => Promise<unknown> };
+    window.addEventListener("message", async ({ data, source }) => {
+      if (source !== iframe.contentWindow) return;
+      const send = (payload: Record<string, unknown>) => iframe.contentWindow?.postMessage({ jsonrpc: "2.0", ...payload }, "*");
+      if (data.method === "ui/initialize") {
+        send({ id: data.id, result: { protocolVersion: data.params.protocolVersion, hostInfo: host, hostCapabilities: { serverTools: {} }, hostContext: {} } });
+      } else if (data.method === "ui/notifications/initialized") {
+        send({ method: "ui/notifications/tool-result", params: manifest });
+      } else if (data.method === "tools/call" && storage.callStorageTool) {
+        send({ id: data.id, result: await storage.callStorageTool(data.params) });
+      }
+    });
+    iframe.srcdoc = html;
+  }, { html: contents[0].text, manifest });
+  const app = page.frameLocator('iframe[title="File manager app"]');
+  const browser = app.getByRole("grid", { name: "Files and folders" });
+  await expect(browser.getByText("Reference", { exact: true })).toBeVisible();
+  await browser.getByText("Reference", { exact: true }).dblclick();
+  await expect(browser.getByText("example.csv", { exact: true })).toBeVisible();
+});
+
+test("uses context actions and shortcuts for the same file operations", async ({ page }) => {
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await page.goto("/storage");
+  const grid = page.getByRole("grid", { name: "Files and folders" });
+  const menu = page.getByRole("menu", { name: "File actions menu" });
+  const notes = grid.getByText("Notes.txt", { exact: true });
+  await expect(notes).toBeVisible();
+
+  await page.locator(".listing .columns").click({ button: "right" });
+  await expect(menu.getByRole("menuitem", { name: /^Refresh folder/ })).toBeVisible();
+  await expect(menu.getByRole("menuitem", { name: /^Download/ })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+
+  await notes.click({ button: "right" });
+  await expect(menu.getByRole("menuitem", { name: "Download", exact: true })).toBeVisible();
+  await menu.getByRole("menuitem", { name: "Version history", exact: true }).click();
+  await expect(page.getByRole("complementary", { name: "File details" }).getByRole("heading", { name: "Version history" })).toBeVisible();
+
+  await notes.click();
+  await page.keyboard.press("Alt+Shift+n");
+  await page.getByRole("textbox", { name: "Folder name" }).fill("Shortcut workspace");
+  await page.getByRole("button", { name: "Create", exact: true }).click();
+  const folder = grid.getByText("Shortcut workspace", { exact: true });
+  await expect(folder).toBeVisible();
+  await notes.click();
+  await page.keyboard.press("Control+c");
+  await folder.click({ button: "right" });
+  await menu.getByRole("menuitem", { name: /^Paste into folder/ }).click();
+  await folder.dblclick();
+  await expect(notes).toBeVisible();
+
+  await notes.click();
+  await page.keyboard.press("Shift+F10");
+  await expect(menu.getByRole("menuitem", { name: /^Rename/ })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await notes.click();
+  await page.keyboard.press("F2");
+  const rename = grid.getByRole("textbox", { name: "New name" });
+  await rename.fill("Keyboard notes.txt");
+  await rename.press("Enter");
+  const renamed = grid.getByText("Keyboard notes.txt", { exact: true });
+  await expect(renamed).toBeVisible();
+
+  await renamed.click();
+  await page.keyboard.press("Control+x");
+  await page.keyboard.press("Alt+ArrowUp");
+  await expect(folder).toBeVisible();
+  await page.getByRole("button", { name: "Paste here", exact: true }).focus();
+  await page.keyboard.press("Control+v");
+  await expect(renamed).toBeVisible();
+
+  await renamed.click();
+  await page.keyboard.press("Control+f");
+  const search = page.getByRole("searchbox", { name: "Search files" });
+  await expect(search).toBeFocused();
+  await search.fill("Keyboard");
+  await page.keyboard.press("Control+a");
+  await page.keyboard.press("Backspace");
+  await expect(search).toHaveValue("");
+  await renamed.click();
+  await page.keyboard.press("Control+a");
+  await expect(page.getByText(/^(?:[2-9]|[1-9]\d+) selected$/)).toBeVisible();
+  await renamed.click({ button: "right" });
+  await expect(menu.getByRole("menuitem", { name: /^Rename/ })).toHaveCount(0);
+  await menu.getByRole("menuitem", { name: /^Clear selection/ }).click();
+  await expect(page.getByText(/^\d+ selected$/)).toHaveCount(0);
+
+  await page.getByRole("button", { name: "Grid view", exact: true }).click();
+  await renamed.click({ button: "right" });
+  await expect(menu.getByRole("menuitem", { name: /^Rename/ })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "List view", exact: true }).click();
+  await renamed.click();
+  await page.keyboard.press("Delete");
+  const confirm = page.getByRole("group", { name: "Move selection to trash" });
+  await expect(confirm).toBeVisible();
+  await expect(renamed).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(confirm).toHaveCount(0);
+  await renamed.click();
+  await page.keyboard.press("Delete");
+  await confirm.getByRole("button", { name: "Confirm" }).click();
+  await expect(renamed).toHaveCount(0);
+
+  await page.getByRole("button", { name: "Trash", exact: true }).click();
+  await expect(page.getByText("Keyboard notes.txt", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Keyboard shortcuts", exact: true }).click();
+  const help = page.getByRole("dialog", { name: "Keyboard shortcuts" });
+  await expect(help.getByText("Ctrl+C", { exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(help).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("keeps context mutations out of a read-only manifest", async ({ page }) => {
+  const calls: string[] = [];
+  await page.route("**/mcp", async route => {
+    const req = route.request();
+    if (req.method() !== "POST") return route.continue();
+    const rpc = req.postDataJSON();
+    if (rpc.method !== "tools/call") return route.continue();
+    calls.push(rpc.params.name);
+    if (rpc.params.name !== "storage_open_file_manager") return route.continue();
+    const response = await route.fetch();
+    const body = await response.json();
+    body.result.structuredContent.actions = ["list_files", "download_file", "list_versions"];
+    await route.fulfill({ response, json: body });
+  });
+  await page.goto("/storage");
+  const grid = page.getByRole("grid", { name: "Files and folders" });
+  const notes = grid.getByText("Notes.txt", { exact: true });
+  await notes.click({ button: "right" });
+  const menu = page.getByRole("menu", { name: "File actions menu" });
+  await expect(menu.getByRole("menuitem", { name: "Download", exact: true })).toBeVisible();
+  await expect(menu.getByRole("menuitem", { name: /Rename|Cut|Copy|trash/ })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await notes.click();
+  await page.keyboard.press("F2");
+  await page.keyboard.press("Delete");
+  await expect(grid.getByRole("textbox", { name: "New name" })).toHaveCount(0);
+  await expect(page.getByRole("group", { name: "Move selection to trash" })).toHaveCount(0);
+  await page.keyboard.press("Control+f");
+  await expect(page.getByRole("searchbox", { name: "Search files" })).toBeFocused();
+  expect(calls.every(name => ["storage_open_file_manager", "storage_list_files"].includes(name))).toBe(true);
+});

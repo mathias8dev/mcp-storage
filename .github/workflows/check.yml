@@ -42,3 +42,13 @@ jobs:
           uv venv --python 3.12 "$RUNNER_TEMP/sdk"
           uv pip install --python "$RUNNER_TEMP/sdk/bin/python" dist/*.whl
           "$RUNNER_TEMP/sdk/bin/python" examples/local.py
+      - name: Build File Manager
+        run: |
+          npm ci --prefix ui
+          npm run --prefix ui check
+          npm run --prefix ui build
+      - name: Test File Manager in Chromium
+        working-directory: ui
+        run: |
+          ./node_modules/.bin/playwright install --with-deps chromium
+          npm test
