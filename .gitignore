@@ -1,0 +1,11 @@
+.venv/
+.uv-cache/
+dist/
+*.egg-info/
+__pycache__/
+.*_cache/
+.coverage
+.env*
+!.env.example
+*.sqlite*
+storage/

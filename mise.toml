@@ -1,0 +1,20 @@
+[tools]
+uv = "0.13.5"
+
+[tasks.setup]
+run = "uv sync --all-extras --locked"
+
+[tasks.format]
+run = ["uv run --locked ruff check --fix .", "uv run --locked ruff format ."]
+
+[tasks.lint]
+run = ["uv run --locked ruff format --check .", "uv run --locked ruff check .", "uv run --locked --all-extras mypy"]
+
+[tasks.test]
+run = "uv run --locked --all-extras pytest -q"
+
+[tasks.build]
+run = "uv build"
+
+[tasks.check]
+run = ["mise run setup", "mise run lint", "mise run test", "mise run build"]
