@@ -1,5 +1,6 @@
 import os
 import socket
+from dataclasses import replace
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
@@ -8,7 +9,7 @@ import httpx
 import pytest
 from moto.server import ThreadedMotoServer
 
-from mcp_storage import S3, Codec, Compression, Invalid
+from mcp_storage import S3, Codec, Compression, Conflict, Invalid
 
 
 @pytest.fixture
@@ -75,6 +76,18 @@ def test_multipart_download_range_and_signature(factory, cloud):
     store.save("log", text, compression=Compression.FAST)
     assert store.read("log") == text
     assert httpx.get(store.signed_url("log")).content == text
+
+
+def test_scoped_s3_prefix_isolates_provider_keys_and_binds_the_catalog(factory, cloud):
+    provider, client = cloud
+    scoped = replace(provider, prefix="apps/pepite/jobs/one")
+    store = factory(s3=scoped)
+    store.save("source", b"video")
+    objects = client.list_objects_v2(Bucket=provider.bucket)["Contents"]
+    assert len(objects) == 1 and objects[0]["Key"].startswith(f"{scoped.prefix}/")
+    assert store.read("source") == b"video"
+    with pytest.raises(Conflict, match="Catalog provider"):
+        factory(s3=replace(provider, prefix="apps/pepite/jobs/two"))
 
 
 def test_cache_eviction_repair_and_stream_bypass(factory, cloud, tmp_path, monkeypatch):
@@ -181,17 +194,19 @@ def test_hybrid_lifecycle_and_versioned_cleanup(factory, cloud, tmp_path, monkey
     assert not result.get("Versions") and not result.get("DeleteMarkers")
 
 
-def test_direct_put(factory, cloud):
+@pytest.mark.parametrize("prefix", ["", "apps/direct"])
+def test_direct_put(factory, cloud, prefix):
     import hashlib
 
     from mcp_storage import Conflict, Forbidden, Permission
 
     data = os.urandom(8 * 1024**2 + 5)
-    store = factory(s3=cloud[0])
+    provider = replace(cloud[0], prefix=prefix)
+    store = factory(s3=provider)
     t = store.transfers
     digest = hashlib.sha256(data).hexdigest()
     with pytest.raises(Forbidden):
-        factory(s3=cloud[0], permissions=[Permission.WRITE]).transfers.prepare(
+        factory(s3=provider, permissions=[Permission.WRITE]).transfers.prepare(
             "p", len(data), digest, direct=True
         )
     a = t.prepare("p", len(data), digest, direct=True)
@@ -199,6 +214,8 @@ def test_direct_put(factory, cloud):
         t.complete(a.id)
     for i in [1, 0]:
         put = t.sign_part(a.id, i)
+        if prefix:
+            assert urlparse(put.url).path.startswith(f"/{provider.bucket}/{prefix}/")
         assert "content-length" in parse_qs(urlparse(put.url).query)["X-Amz-SignedHeaders"][0]
         part = data[a.part_size * i : a.part_size * (i + 1)]
         assert len(part) == put.length

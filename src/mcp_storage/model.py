@@ -95,6 +95,7 @@ class S3:
     endpoint: str
     key_id: str = field(repr=False)
     application_key: str = field(repr=False)
+    prefix: str = ""
 
     def __post_init__(self) -> None:
         if not all(
@@ -114,6 +115,14 @@ class S3:
             raise Invalid("Expected an HTTPS S3 origin or a loopback test endpoint")
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{1,61}[a-zA-Z0-9]", self.bucket):
             raise Invalid("Invalid S3 bucket")
+        if self.prefix and (
+            len(self.prefix) > 512
+            or any(
+                not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", part)
+                for part in self.prefix.split("/")
+            )
+        ):
+            raise Invalid("Invalid S3 prefix")
 
     @classmethod
     def from_env(
@@ -121,8 +130,16 @@ class S3:
     ) -> "S3 | None":
         source = os.environ if env is None else env
         keys = ("BUCKET_NAME", "REGION", "ENDPOINT", "KEY_ID", "APPLICATION_KEY")
-        values = [source.get(prefix + k, "") for k in keys]
-        return cls(*values) if any(values) else None
+        bucket, region, endpoint, key_id, application_key = (
+            source.get(prefix + k, "") for k in keys
+        )
+        root = source.get(prefix + "PREFIX", "")
+        if not any((bucket, region, endpoint, key_id, application_key, root)):
+            return None
+        return cls(bucket, region, endpoint, key_id, application_key, prefix=root)
+
+    def _object_root(self, namespace: str) -> str:
+        return f"{self.prefix}/{namespace}" if self.prefix else namespace
 
 
 def metadata_json(values: dict[str, str]) -> str:

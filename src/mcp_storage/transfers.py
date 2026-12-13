@@ -258,7 +258,7 @@ class Transfers:
                 "put_object",
                 Params={
                     "Bucket": config.bucket,
-                    "Key": f"{self.space}/{key}",
+                    "Key": f"{config._object_root(self.space)}/{key}",
                     "ContentLength": length,
                 },
                 ExpiresIn=ttl,

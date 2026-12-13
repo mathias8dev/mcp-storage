@@ -103,6 +103,8 @@ Local mode stores the catalog and objects under a persistent private root. Set a
 
 Use a dedicated bucket or provider-enforced prefix and scoped credentials for each application. Permit reading, writing and removing SDK objects including specific versions. Use opaque SDK keys exclusively. Keep the **catalog persistent even in cloud mode**. Losing it loses the mapping between names and objects.
 
+Set `S3(prefix="...", ...)` or `MCP_STORAGE_B2_PREFIX` to place the namespace under a trusted, provider-scoped prefix. A prefix of `apps/example` and namespace `media` store objects under `apps/example/media/`. The prefix is part of the catalog's backend identity. Changing it requires an explicit migration.
+
 - With S3 configured, new unique objects go to the bucket by default. With `hybrid=True`, they start locally. A local catalog can opt into hybrid storage using the same persistent root and a fixed cloud destination. A provider change never silently moves existing data.
 - `store.lifecycle.offload` verifies a remote copy before releasing local content for that digest. `hydrate` pins a verified local original for full and range reads. `evict` verifies the authoritative remote bytes before releasing the replica and its cache entry. Pins are host-local and outside the LRU limit.
 - SQLite suits a single persistent host. For independent replicas, use the same PostgreSQL `database_url`, namespace and cloud configuration. The database role must be able to create and migrate the tables. Local or hybrid primary objects require a shared persistent filesystem. Pin and cache cleanup is local to the host performing it.

@@ -129,10 +129,11 @@ class Objects:
             self.identity = "fs:" + str(base.resolve())
             self.op = opendal.Operator("fs", root=str(base))
         else:
-            self.identity = f"s3:{s3.endpoint.rstrip('/')}/{s3.bucket}/{space}"
+            base_key = s3._object_root(space)
+            self.identity = f"s3:{s3.endpoint.rstrip('/')}/{s3.bucket}/{base_key}"
             self.op = opendal.Operator(
                 "s3",
-                root=space,
+                root=base_key,
                 bucket=s3.bucket,
                 region=s3.region,
                 endpoint=s3.endpoint,
