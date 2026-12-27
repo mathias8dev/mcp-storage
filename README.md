@@ -439,6 +439,20 @@ the original digest. Success and cancellation discard the work directory.
 For a terminal failure, `jobs.discard_work(id)` frees scratch space without
 removing the source. Keep work files and the queue private.
 
+For a versioned source outside the worker's filesystem, register a trusted
+resolver with `store.jobs.register_range_source(provider, resolve)` on each
+worker and enqueue a `RangeSource(provider, locator, revision, size)`.
+The resolver returns a `RangeAccess` that supplies the file SHA-256 and ordered
+block hashes for the requested block size, reads the requested ranges, and
+checks the pinned revision before publication. Keep the provider identifier and
+locator stable across restarts. Store credentials in the host adapter.
+
+Range jobs use the raw codec, share the ordinary upload policies and persist
+their native multipart progress. The SDK streams the requested ranges and
+verifies the resulting object. A caller that needs a frozen local copy or
+local compression can still enqueue a local `Path`. Use `request_id` to make
+repeated submissions of the same job idempotent.
+
 Inspect `store.admin.transfer_diagnostics()` or the manage-only MCP tool
 `storage_transfer_diagnostics` for concurrent requests, outstanding and buffered
 bytes, throughput, latency, cooldown, retries and reuse. Counts cover admitted

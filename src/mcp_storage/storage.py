@@ -299,6 +299,7 @@ class Storage:
         baseline: Record | None = None,
         generation: str | None = None,
         work: Path | None = None,
+        source_index: list[Block] | None = None,
     ) -> FileInfo:
         self._require(Permission.WRITE)
         if replace_sha256 is not None:
@@ -362,8 +363,18 @@ class Storage:
                 index = self._provider(rec).assemble(rec, prepared.stream)
             else:
                 rec, index = self._upload(
-                    path, prepared.file, digest, size, policy, remote, key, work=work
+                    path,
+                    prepared.file,
+                    digest,
+                    size,
+                    policy,
+                    remote,
+                    key,
+                    work=work,
+                    source_index=source_index,
                 )
+                prepared.verify()
+            if source_index is not None and existing is not None:
                 prepared.verify()
             with self._db.transaction() as c:
                 ctx.check()
@@ -372,7 +383,9 @@ class Storage:
                     generation is not None and self._db.generation(c, path) != generation
                 ):
                     raise Conflict("Queued destination changed")
-                if isinstance(prepared, Prepared):
+                # Range verification can contact another service. The bytes
+                # were checked before taking the catalog writer lock.
+                if isinstance(prepared, Prepared) and source_index is None:
                     prepared.verify()
                 if transfer_id:
                     self.transfers._commit(c, transfer_id, path, digest, size)
@@ -404,7 +417,11 @@ class Storage:
         key: str,
         *,
         work: Path | None = None,
+        source_index: list[Block] | None = None,
     ) -> tuple[Record, list[Block]]:
+        if source_index is not None:
+            rec = Record(FileInfo(path, digest, size, size, Codec.RAW, False, remote=remote), key)
+            return self._send_object(rec, raw, source_index)
         with ExitStack() as stack:
             with self._pool.preparing():
                 encoded, codec, length, index = stack.enter_context(

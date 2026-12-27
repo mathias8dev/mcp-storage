@@ -22,6 +22,7 @@ from .model import (
     StorageFeature,
     UploadPolicy,
 )
+from .range_source import RangeAccess, RangeFingerprint, RangeSource
 from .salvage import CloudRecovery, SalvageReport
 from .storage import Storage
 from .watch import WatchStatus
@@ -43,6 +44,9 @@ __all__ = [
     "Direction",
     "Job",
     "JobState",
+    "RangeAccess",
+    "RangeFingerprint",
+    "RangeSource",
     "controlled",
     "TransferEnvironment",
     "Interrupted",

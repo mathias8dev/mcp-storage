@@ -6,6 +6,7 @@ import random
 import re
 import shutil
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,6 +22,8 @@ from mcp_storage import (
     Compression,
     EncryptionPolicy,
     LocalKeyProvider,
+    RangeFingerprint,
+    RangeSource,
     Storage,
     TransferEnvironment,
     multipart,
@@ -29,7 +32,7 @@ from mcp_storage.adaptive import MIB
 from mcp_storage.encryption import FRAME_OVERHEAD
 
 
-def exercise(size, root, provider, monkeypatch, encrypted):
+def exercise(size, root, provider, monkeypatch, encrypted, *, ranged=False):
     wire_size = size + (size + MIB - 1) // MIB * FRAME_OVERHEAD if encrypted else size
     policy = (
         EncryptionPolicy(LocalKeyProvider({"test-key": b"t" * 32}), "test-key")
@@ -214,8 +217,34 @@ def exercise(size, root, provider, monkeypatch, encrypted):
     thread.start()
     cfg = replace(provider, endpoint=f"http://127.0.0.1:{server.server_port}")
 
+    original_stamp = original.stat()
+
+    class TestSource:
+        def fingerprint(self, block_size):
+            digest, blocks = hashlib.sha256(), []
+            with original.open("rb") as file:
+                for block in iter(lambda: file.read(block_size), b""):
+                    digest.update(block)
+                    blocks.append(hashlib.sha256(block).hexdigest())
+            return RangeFingerprint(digest.hexdigest(), tuple(blocks))
+
+        @contextmanager
+        def open(self, offset, length):
+            assert 0 <= offset < size and length <= size - offset
+            with original.open("rb") as file:
+                file.seek(offset)
+                yield file
+
+        def verify(self):
+            current = original.stat()
+            assert (current.st_ino, current.st_size, current.st_ctime_ns) == (
+                original_stamp.st_ino,
+                original_stamp.st_size,
+                original_stamp.st_ctime_ns,
+            )
+
     def reopen(path):
-        return Storage(
+        store = Storage(
             path,
             namespace="large-test",
             s3=cfg,
@@ -223,6 +252,9 @@ def exercise(size, root, provider, monkeypatch, encrypted):
             encryption=policy,
             transfer_environment=environment,
         )
+        if ranged:
+            store.jobs.register_range_source("qualification", lambda source: TestSource())
+        return store
 
     start = time.monotonic()
     store = None
@@ -239,7 +271,17 @@ def exercise(size, root, provider, monkeypatch, encrypted):
 
     try:
         store = reopen(root / "sdk")
-        job = store.jobs.enqueue_upload("video", original, compression=Compression.NONE)
+        if ranged:
+            job = store.jobs.enqueue_upload(
+                "video", RangeSource("qualification", "video", "fixture-version", size)
+            )
+
+            def staging_forbidden(*args, **kwargs):
+                pytest.fail("A range upload must not encode or spool on the gateway")
+
+            monkeypatch.setattr("mcp_storage.storage.working_copy", staging_forbidden)
+        else:
+            job = store.jobs.enqueue_upload("video", original, compression=Compression.NONE)
         monkeypatch.setattr(multipart, "_send", cut)
         (first,) = store.jobs.run_pending()
         print(
@@ -252,6 +294,9 @@ def exercise(size, root, provider, monkeypatch, encrypted):
             flush=True,
         )
         assert first.state == "waiting" and not store.exists("video")
+        if ranged:
+            files = (path for path in (root / "sdk").rglob("*") if path.is_file())
+            assert sum(path.stat().st_size for path in files) < 64 * MIB
         acknowledged = len(state["parts"])
         store.close()
         monkeypatch.setattr(multipart, "_send", send)
@@ -330,3 +375,24 @@ def test_multipart_interruption_cold_catalog_and_exact_restore(
 ):
     with TemporaryDirectory(dir=tmp_path) as folder:
         exercise(size, Path(folder), cloud[0], monkeypatch, encrypted)
+
+
+@pytest.mark.parametrize(
+    "size",
+    [
+        pytest.param(32 * MIB + 1, id="32-mib"),
+        pytest.param(
+            30 * 1024 * MIB,
+            id="30-gib",
+            marks=pytest.mark.skipif(
+                os.getenv("MCS_RUN_LARGE") != "1",
+                reason="Enable MCS_RUN_LARGE=1 for the 30 GiB case",
+            ),
+        ),
+    ],
+)
+def test_ranged_source_resumes_and_restores_without_payload_staging(
+    cloud, tmp_path, monkeypatch, size
+):
+    with TemporaryDirectory(dir=tmp_path) as folder:
+        exercise(size, Path(folder), cloud[0], monkeypatch, encrypted=False, ranged=True)

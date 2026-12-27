@@ -306,3 +306,144 @@ def test_cleanup_aborts_abandoned_upload(factory, cloud, monkeypatch):
     assert store.collect() == 1
     assert not client.list_multipart_uploads(Bucket=s3.bucket).get("Uploads")
     assert not store.exists("unfinished")
+
+
+def test_versioned_range_upload_resumes_without_a_local_staging_file(
+    factory, cloud, monkeypatch, tmp_path
+):
+    """Use the native multipart queue with an opaque non-filesystem source."""
+    import hashlib
+    from contextlib import contextmanager
+    from io import BytesIO
+
+    from mcp_storage import RangeFingerprint, RangeSource, UploadPolicy
+
+    s3, _ = cloud
+    store = factory(s3=s3, cloud_recovery=True)
+    data = b"range-source" * (3 * MIB)
+    original = store.save("movie", b"prior revision", compression=Compression.NONE)
+
+    class Access:
+        def fingerprint(self, block_size):
+            return RangeFingerprint(
+                hashlib.sha256(data).hexdigest(),
+                tuple(
+                    hashlib.sha256(data[i : i + block_size]).hexdigest()
+                    for i in range(0, len(data), block_size)
+                ),
+            )
+
+        @contextmanager
+        def open(self, offset, length):
+            with BytesIO(data[offset : offset + length]) as stream:
+                yield stream
+
+        def verify(self):
+            pass
+
+    ref = RangeSource("runner", "render.mov", "revision-a", len(data))
+    store.jobs.register_range_source("runner", lambda source: Access())
+    request_id = "a" * 32
+    job = store.jobs.enqueue_upload(
+        "movie", ref, policy=UploadPolicy.VERSIONED, request_id=request_id
+    )
+    assert (
+        store.jobs.enqueue_upload(
+            "movie", ref, policy=UploadPolicy.VERSIONED, request_id=request_id
+        )
+        == job
+    )
+    with pytest.raises(Conflict, match="identifier"):
+        store.jobs.enqueue_upload("movie", ref, request_id=request_id)
+    send = multipart._send
+    attempted = []
+
+    def interrupted(client, **options):
+        attempted.append((options["UploadId"], options["PartNumber"]))
+        if len(attempted) == 2:
+            raise OSError("transient test interruption")
+        return send(client, **options)
+
+    def never_stage(*args, **kwargs):
+        pytest.fail("A range upload must not prepare a full local copy")
+
+    monkeypatch.setattr(multipart, "_send", interrupted)
+    monkeypatch.setattr("mcp_storage.storage.working_copy", never_stage)
+    (waiting,) = store.jobs.run_pending()
+    assert waiting.state == JobState.WAITING and waiting.confirmed
+    assert store.stat("movie") == original
+    store.close()
+    reopened = factory(s3=s3, cloud_recovery=True)
+    reopened.jobs.register_range_source("runner", lambda source: Access())
+    reopened.jobs.retry(job.id)
+    (done,) = reopened.jobs.run_pending()
+    assert done.state == JobState.DONE and done.sha256 == hashlib.sha256(data).hexdigest()
+    assert len({upload for upload, _ in attempted}) == 1
+    assert [number for _, number in attempted].count(attempted[0][1]) == 1
+    assert reopened.versions.list_versions("movie").entries[0].file.sha256 == original.sha256
+    reopened.close()
+    cold = factory(root=tmp_path / "cold", s3=s3, cloud_recovery=True)
+    assert b"".join(cold.iter_bytes("movie")) == data
+
+
+def test_additive_queue_migration_keeps_pending_local_jobs(factory, db_url, tmp_path):
+    options = {"shared_job_group": "migration-test"} if db_url else {}
+    first = factory(**options)
+    original = tmp_path / "existing-job"
+    original.write_bytes(b"already queued")
+    task = first.jobs.enqueue_upload("legacy", original)
+    with first.jobs._db() as db:
+        db.execute("ALTER TABLE jobs DROP COLUMN provider")
+    first.close()
+
+    reopened = factory(**options)
+    assert reopened.jobs.status(task.id).state == JobState.QUEUED
+    (done,) = reopened.jobs.run_pending()
+    assert done.id == task.id and done.state == JobState.DONE
+    assert reopened.read("legacy") == original.read_bytes()
+
+
+@pytest.mark.parametrize("changed", ["source", "destination"])
+def test_range_publication_preserves_previous_revision_on_conflict(factory, changed):
+    import hashlib
+    from contextlib import contextmanager
+    from io import BytesIO
+
+    from mcp_storage import RangeFingerprint, RangeSource, UploadPolicy
+
+    storage = factory()
+    storage.save("video", b"before")
+    payload = b"new revision"
+
+    class Access:
+        opened = False
+
+        def fingerprint(self, block_size):
+            digest = hashlib.sha256(payload).hexdigest()
+            return RangeFingerprint(digest, (digest,))
+
+        @contextmanager
+        def open(self, offset, length):
+            self.opened = True
+            if changed == "destination":
+                current = storage.stat("video")
+                storage.save("video", b"concurrent", replace_sha256=current.sha256)
+            with BytesIO(payload[offset : offset + length]) as stream:
+                yield stream
+
+        def verify(self):
+            if changed == "source" and self.opened:
+                raise Conflict("Source revision changed")
+
+    access = Access()
+    storage.jobs.register_range_source("runner", lambda source: access)
+    storage.jobs.enqueue_upload(
+        "video",
+        RangeSource("runner", "render.mov", "revision-a", len(payload)),
+        policy=UploadPolicy.LATEST_ONLY,
+    )
+    (result,) = storage.jobs.run_pending()
+    assert result.state == JobState.FAILED and result.error == "Conflict"
+    assert storage.read("video") == (b"before" if changed == "source" else b"concurrent")
+    history = storage.versions.list_versions("video").entries
+    assert len(history) == int(changed == "destination")

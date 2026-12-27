@@ -9,7 +9,7 @@ import shutil
 import sqlite3
 import time
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -37,8 +37,10 @@ from .model import (
     logical,
     page_size,
 )
+from .payload import BLOCK, Block
+from .range_source import RangeAccess, RangeCursor, RangeSource
 from .schema import job_commits
-from .staging import identity, prepare
+from .staging import Prepared, identity, prepare
 from .work_queue import SharedWork, WorkDB, WorkRow, sqlite_schema, work_clock
 
 if TYPE_CHECKING:
@@ -72,6 +74,7 @@ class Job:
     error: str | None
     policy: UploadPolicy = UploadPolicy.CREATE_ONLY
     failures: int = 0
+    sha256: str | None = None
 
 
 def _job(row: WorkRow) -> Job:
@@ -87,6 +90,7 @@ def _job(row: WorkRow) -> Job:
         row["error"],
         UploadPolicy(row["policy"]),
         row["failures"],
+        row["digest"],
     )
 
 
@@ -95,6 +99,7 @@ class TransferJobs:
 
     def __init__(self, store: "Storage", shared_group: str | None = None):
         self.s = store
+        self._sources: dict[str, Callable[[RangeSource], RangeAccess]] = {}
         scope = (
             store._objects.identity,
             store._hybrid and not store._remote_writes,
@@ -127,40 +132,73 @@ class TransferJobs:
             sqlite_schema(db)
             yield db
 
+    def register_range_source(
+        self, provider: str, resolve: Callable[[RangeSource], RangeAccess]
+    ) -> None:
+        """Register a trusted source resolver before starting workers."""
+        if not provider:
+            raise Invalid("Invalid range source provider")
+        self._sources[provider] = resolve
+
     def enqueue_upload(
         self,
         path: str,
-        source: Path,
+        source: Path | RangeSource,
         *,
-        compression: Compression = Compression.AUTO,
+        compression: Compression | None = None,
         policy: UploadPolicy = UploadPolicy.CREATE_ONLY,
+        request_id: str | None = None,
     ) -> Job:
         self.s._require(Permission.MANAGE, Permission.READ, Permission.WRITE)
         policy = UploadPolicy(policy)
         path = logical(path)
         if policy in (UploadPolicy.VERSIONED, UploadPolicy.LATEST_ONLY):
             self.s._require(Permission.DELETE)
+        provider = None
+        if isinstance(source, RangeSource):
+            if source.provider not in self._sources or not source.locator or not source.revision:
+                raise Invalid("Unknown or incomplete range source")
+            if not 0 <= source.size < 2**63:
+                raise Invalid("Invalid range source size")
+            if compression not in (None, Compression.NONE):
+                raise Invalid("Range uploads use the raw codec")
+            provider, locator, stamp, size = (
+                source.provider,
+                source.locator,
+                source.revision,
+                source.size,
+            )
+            compression = Compression.NONE
+        else:
+            local = source.resolve(strict=True)
+            if not local.is_file():
+                raise Invalid("Expected an ordinary upload file")
+            info = local.stat()
+            locator, stamp, size = str(local), json.dumps(identity(info)), info.st_size
+            compression = Compression(compression or Compression.AUTO)
+        if request_id is not None and (
+            len(request_id) != 32 or any(ch not in "0123456789abcdef" for ch in request_id)
+        ):
+            raise Invalid("Invalid transfer request identifier")
         with self.s._db.locked() as c:
             try:
                 baseline = self.s._db.lookup(c, path).revision()
             except Missing:
                 baseline = ""
             generation = self.s._db.generation(c, path)
-        source = source.resolve(strict=True)
-        if not source.is_file():
-            raise Invalid("Expected an ordinary upload file")
-        info = source.stat()
         return self._add(
             path,
-            source,
+            locator,
             Direction.UPLOAD,
-            info.st_size,
-            json.dumps(identity(info)),
+            size,
+            stamp,
             None,
             compression,
             policy,
             baseline,
             generation,
+            provider=provider,
+            request_id=request_id,
         )
 
     def enqueue_download(self, path: str, destination: Path) -> Job:
@@ -181,7 +219,7 @@ class TransferJobs:
     def _add(
         self,
         path: str,
-        local: Path,
+        local: Path | str,
         direction: Direction,
         size: int,
         stamp: str | None,
@@ -190,9 +228,39 @@ class TransferJobs:
         policy: UploadPolicy = UploadPolicy.CREATE_ONLY,
         baseline: str | None = None,
         generation: str | None = None,
+        *,
+        provider: str | None = None,
+        request_id: str | None = None,
     ) -> Job:
-        ident = uuid4().hex
+        ident = request_id or uuid4().hex
         with self._db() as db:
+            if request_id is not None:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT * FROM jobs WHERE id=?", (ident,)).fetchone()
+                if row is not None:
+                    fields = (
+                        "path",
+                        "local",
+                        "direction",
+                        "size",
+                        "stamp",
+                        "compression",
+                        "policy",
+                        "provider",
+                    )
+                    values = (
+                        path,
+                        str(local),
+                        direction,
+                        size,
+                        stamp,
+                        compression,
+                        policy,
+                        provider,
+                    )
+                    if tuple(row[key] for key in fields) != values:
+                        raise Conflict("Transfer request identifier already used")
+                    return _job(row)
             self._insert(
                 db,
                 ident,
@@ -206,6 +274,7 @@ class TransferJobs:
                 policy,
                 baseline,
                 generation,
+                provider=provider,
             )
         return self.status(ident)
 
@@ -214,7 +283,7 @@ class TransferJobs:
         db: WorkDB,
         ident: str,
         path: str,
-        local: Path,
+        local: Path | str,
         direction: Direction,
         size: int,
         stamp: str | None,
@@ -223,11 +292,13 @@ class TransferJobs:
         policy: UploadPolicy,
         baseline: str | None,
         generation: str | None = None,
+        *,
+        provider: str | None = None,
     ) -> None:
         try:
             db.execute(
-                """INSERT INTO jobs(id,path,local,direction,state,size,stamp,digest,compression,policy,baseline,generation)
-                VALUES(?,?,?,?,'queued',?,?,?,?,?,?,?)""",
+                """INSERT INTO jobs(id,path,local,direction,state,size,stamp,digest,compression,policy,baseline,generation,provider)
+                VALUES(?,?,?,?,'queued',?,?,?,?,?,?,?,?)""",
                 (
                     ident,
                     path,
@@ -240,6 +311,7 @@ class TransferJobs:
                     policy,
                     baseline,
                     generation,
+                    provider,
                 ),
             )
         except (sqlite3.IntegrityError, sa.exc.IntegrityError):
@@ -378,6 +450,64 @@ class TransferJobs:
             raise Conflict("Destination changed after scheduling")
         if current and (current.info.archived or policy == UploadPolicy.CREATE_ONLY):
             raise Conflict("Destination occupied")
+        with self._prepare_source(row, local, expected) as (prepared, index):
+            if current and current.info.sha256 == prepared.digest:
+                if track := control.get().prepared:
+                    track(prepared.digest)
+                return self._finish_upload(current, policy, generation, verify=prepared.verify)
+            if current and policy == UploadPolicy.SKIP_UNCHANGED:
+                raise Conflict("Different content at destination")
+            self.s._save(
+                path,
+                prepared,
+                Compression(row["compression"]),
+                current.info.sha256 if current else None,
+                None,
+                job_id=row["id"],
+                baseline=current,
+                generation=generation,
+                work=self._work(row["id"]),
+                source_index=index,
+            )
+        with db.locked() as c:
+            saved = db.lookup(c, path)
+            generation = db.generation(c, path)
+            if db.write_token(c, saved) != c.scalar(
+                sa.select(job_commits.c.revision).where(
+                    job_commits.c.space == self.s._space, job_commits.c.id == row["id"]
+                )
+            ):
+                raise Conflict("Published destination changed")
+        return self._finish_upload(saved, policy, generation)
+
+    @contextmanager
+    def _prepare_source(
+        self, row: WorkRow, local: Path, expected: str | None
+    ) -> Iterator[tuple[Prepared, list[Block] | None]]:
+        if row["provider"] is not None:
+            source = RangeSource(row["provider"], row["local"], row["stamp"], row["size"])
+            resolve = self._sources.get(source.provider)
+            if resolve is None:
+                raise Deferred(1, "Range source provider is not registered")
+            access = resolve(source)
+            fingerprint = access.fingerprint(BLOCK)
+            if expected is not None and fingerprint.sha256 != expected:
+                raise Conflict("Source contents changed")
+            count = (source.size + BLOCK - 1) // BLOCK
+            digests = (fingerprint.sha256, *fingerprint.blocks)
+            if len(fingerprint.blocks) != count or any(
+                len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest)
+                for digest in digests
+            ):
+                raise IntegrityError("Invalid range source fingerprint")
+            index = [
+                Block(i * BLOCK, min(BLOCK, source.size - i * BLOCK), digest)
+                for i, digest in enumerate(fingerprint.blocks)
+            ]
+            access.verify()
+            with RangeCursor(access, source.size) as reader:
+                yield Prepared(reader, fingerprint.sha256, source.size, access.verify), index
+            return
         if (
             local.resolve(strict=True) != local
             or local.is_symlink()
@@ -390,36 +520,19 @@ class TransferJobs:
             with prepare(src, self.s._root, self.s._pool, known_digest=expected) as prepared:
                 if json.dumps(identity(os.fstat(src.fileno()))) != row["stamp"]:
                     raise Conflict("Changed source after preparation")
-                if current and current.info.sha256 == prepared.digest:
-                    revision = self._finish_upload(current, policy, generation)
-                    prepared.verify()
-                    return revision
-                if current and policy == UploadPolicy.SKIP_UNCHANGED:
-                    raise Conflict("Different content at destination")
-                self.s._save(
-                    path,
-                    prepared,
-                    Compression(row["compression"]),
-                    current.info.sha256 if current else None,
-                    None,
-                    job_id=row["id"],
-                    baseline=current,
-                    generation=generation,
-                    work=self._work(row["id"]),
-                )
-        with db.locked() as c:
-            saved = db.lookup(c, path)
-            generation = db.generation(c, path)
-            if db.write_token(c, saved) != c.scalar(
-                sa.select(job_commits.c.revision).where(
-                    job_commits.c.space == self.s._space, job_commits.c.id == row["id"]
-                )
-            ):
-                raise Conflict("Published destination changed")
-        return self._finish_upload(saved, policy, generation)
+                yield prepared, None
 
-    def _finish_upload(self, rec: Record, policy: UploadPolicy, generation: str) -> str:
+    def _finish_upload(
+        self,
+        rec: Record,
+        policy: UploadPolicy,
+        generation: str,
+        *,
+        verify: Callable[[], None] | None = None,
+    ) -> str:
         self.s._verify_record(rec, reconcile=True, generation=generation)
+        if verify is not None:
+            verify()
         if policy == UploadPolicy.LATEST_ONLY:
             with self.s._db.transaction() as c:
                 self.s._confirm(c, rec)

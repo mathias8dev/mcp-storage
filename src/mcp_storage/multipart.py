@@ -3,7 +3,7 @@
 import hashlib
 import time
 from collections.abc import Iterator
-from contextlib import closing, contextmanager, nullcontext, suppress
+from contextlib import AbstractContextManager, closing, contextmanager, nullcontext, suppress
 from dataclasses import replace
 from threading import Lock
 from typing import IO, TYPE_CHECKING, Any
@@ -16,6 +16,7 @@ from .catalog import Record, garbage
 from .encryption import SeekReader
 from .model import S3, Conflict, IntegrityError, StorageError
 from .payload import Block, EncryptedReader
+from .range_source import RangeCursor
 from .schema import multipart
 
 if TYPE_CHECKING:
@@ -229,11 +230,14 @@ class Multipart:
             length = min(self.unit, size - start)
             # Each encrypted part retains its own frame between small HTTP reads.
             # Only the seek and read on the underlying file are serialized.
-            with (
-                source.fork()
-                if isinstance(source, EncryptedReader)
-                else nullcontext(source) as part
-            ):
+            view: AbstractContextManager[SeekReader]
+            if isinstance(source, RangeCursor):
+                view = source.fork(start, length)
+            elif isinstance(source, EncryptedReader):
+                view = source.fork()
+            else:
+                view = nullcontext(source)
+            with view as part:
                 lock = self.lock if part is source else None
                 tag = _send(
                     client,
