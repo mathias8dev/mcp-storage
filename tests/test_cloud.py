@@ -1,39 +1,12 @@
+import hashlib
 import os
-import socket
 from dataclasses import replace
 from urllib.parse import parse_qs, urlparse
-from uuid import uuid4
 
-import boto3
 import httpx
 import pytest
-from moto.server import ThreadedMotoServer
 
-from mcp_storage import S3, Codec, Compression, Conflict, Invalid
-
-
-@pytest.fixture
-def cloud():
-    # Fail immediately if a restricted runner cannot create a loopback socket.
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-    server = ThreadedMotoServer(ip_address="127.0.0.1", port=0, verbose=False)
-    server.start()
-    try:
-        _, port = server.get_host_and_port()
-        endpoint = f"http://127.0.0.1:{port}"
-        provider = S3("test-" + uuid4().hex, "us-east-1", endpoint, "test", "test")
-        client = boto3.client(
-            "s3",
-            endpoint_url=endpoint,
-            region_name="us-east-1",
-            aws_access_key_id="test",
-            aws_secret_access_key="test",
-        )
-        client.create_bucket(Bucket=provider.bucket)
-        yield provider, client
-    finally:
-        server.stop()
+from mcp_storage import Codec, Compression, Conflict, Invalid
 
 
 def test_multipart_download_range_and_signature(factory, cloud):
@@ -194,6 +167,43 @@ def test_hybrid_lifecycle_and_versioned_cleanup(factory, cloud, tmp_path, monkey
     assert not result.get("Versions") and not result.get("DeleteMarkers")
 
 
+def test_active_direct_upload_preserves_previously_signed_parts(factory, cloud, monkeypatch):
+    import time
+    from types import SimpleNamespace
+
+    import sqlalchemy as sa
+
+    from mcp_storage import transfers
+    from mcp_storage.catalog import garbage
+
+    clock = int(time.time())
+    monkeypatch.setattr(
+        transfers, "time", SimpleNamespace(time=lambda: clock, monotonic=time.monotonic)
+    )
+    provider, client = cloud
+    store = factory(s3=provider, upload_idle_seconds=600)
+    data = b"a" * (8 * 1024**2) + b"z"
+    tx = store.transfers
+    upload = tx.prepare("direct", len(data), hashlib.sha256(data).hexdigest(), direct=True)
+    tx.sign_part(upload.id, 0)
+    key = f"{store._space}/{upload.key(0)}"
+    client.put_object(Bucket=provider.bucket, Key=key, Body=data[: upload.part_size])
+    clock += 550
+    tx.sign_part(upload.id, 1)
+    renewed = tx.status(upload.id)
+    assert renewed.upload.expires > upload.expires
+    assert renewed.received == [0]
+    with store._db.engine.connect() as c:
+        deadline = c.scalar(sa.select(garbage.c.after).where(garbage.c.key == upload.key(0)))
+    assert deadline >= renewed.upload.expires
+    clock = upload.expires + 120
+    assert tx.status(upload.id).received == [0]
+    client.put_object(
+        Bucket=provider.bucket, Key=f"{store._space}/{upload.key(1)}", Body=data[upload.part_size :]
+    )
+    assert tx.complete(upload.id).sha256 == upload.digest
+
+
 @pytest.mark.parametrize("prefix", ["", "apps/direct"])
 def test_direct_put(factory, cloud, prefix):
     import hashlib
@@ -281,6 +291,7 @@ def test_complete_tool_catalog_and_export(factory, cloud):
         "evict_file",
         "compress_file",
         "stats",
+        "transfer_diagnostics",
         "get_quota",
         "analyze_usage",
         "find_duplicates",
@@ -298,6 +309,9 @@ def test_complete_tool_catalog_and_export(factory, cloud):
         async with create_connected_server_and_client_session(app) as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
             assert set(tools) == {"storage_" + n for n in names}
+            assert (await client.call_tool("storage_transfer_diagnostics", {})).structuredContent[
+                "active"
+            ] == 0
             assert tools["storage_import_url"].annotations.openWorldHint
             assert (
                 await client.call_tool(

@@ -1,6 +1,10 @@
 """Independent, namespace-scoped storage for Python applications."""
 
+from .adaptive import Diagnostics, Interrupted, TransferEnvironment, controlled
+from .audit import AuditItem, AuditPage, Finding
 from .directories import Change, Operation
+from .encryption import EncryptionPolicy, KeyProvider, KeyUnavailable, LocalKeyProvider, WrappedKey
+from .jobs import Direction, Job, JobState
 from .model import (
     S3,
     Codec,
@@ -16,11 +20,33 @@ from .model import (
     QuotaExceeded,
     StorageError,
     StorageFeature,
+    UploadPolicy,
 )
+from .salvage import CloudRecovery, SalvageReport
 from .storage import Storage
+from .watch import WatchStatus
 
 __all__ = [
     "Storage",
+    "EncryptionPolicy",
+    "KeyProvider",
+    "KeyUnavailable",
+    "LocalKeyProvider",
+    "WrappedKey",
+    "UploadPolicy",
+    "WatchStatus",
+    "AuditItem",
+    "AuditPage",
+    "Finding",
+    "CloudRecovery",
+    "SalvageReport",
+    "Direction",
+    "Job",
+    "JobState",
+    "controlled",
+    "TransferEnvironment",
+    "Interrupted",
+    "Diagnostics",
     "Change",
     "Operation",
     "QuotaExceeded",

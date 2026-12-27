@@ -98,6 +98,7 @@ class Versions:
             if not row:
                 raise Missing("No such version for this file")
             db.retain(c, current, False)
+            db.changed(c, files, path)
             c.execute(
                 files.update()
                 .where(db.scoped, files.c.path == path)
@@ -108,6 +109,7 @@ class Versions:
     def _trash(self, c: sa.Connection, rec: Record) -> str:
         db = self.s._db
         ident = db.retain(c, rec, True)
+        db.changed(c, files, rec.info.path)
         c.execute(files.delete().where(db.scoped, files.c.path == rec.info.path))
         c.execute(
             garbage.update()
@@ -151,6 +153,7 @@ class Versions:
             db.check_slot(c, path)
             rec = db.attach(c, path, row.digest, row.archived, lineage=row.lineage, meta=row.meta)
             c.execute(history.delete().where(match))
+            db.changed(c, history, trash_id)
             return rec.info
 
     def empty_trash(self, limit: int = 100) -> int:
@@ -172,5 +175,6 @@ class Versions:
                     db.erase_lineage(c, row.lineage, row.digest)
                 else:
                     c.execute(history.delete().where(self.scope, history.c.id == row.id))
+                    db.changed(c, history, row.id)
                     db.release(c, row.digest)
             return len(rows)

@@ -60,7 +60,7 @@ The host starts its usual transport. It authenticates callers and selects the na
 
 ### Tool catalog
 
-These 52 suffixes are available across eight groups. Registration intersects the selected groups with provider availability and permissions.
+These 53 suffixes are available across eight groups. Registration intersects the selected groups with provider availability and permissions.
 
 | StorageFeature | Tool suffixes | Authority |
 | --- | --- | --- |
@@ -72,7 +72,7 @@ These 52 suffixes are available across eight groups. Registration intersects the
 | SHARING | `share_file`, `export_file`, `revoke_share` | Cloud and share. Issuing links also requires read. |
 | VERSIONING | `trash_file`, `list_trash`, `restore_trash`, `empty_trash`, `list_versions`, `restore_version` | Delete to trash, read to list, both read and write to recover. Replacing a revision also needs delete. Emptying requires delete and manage. |
 | LIFECYCLE | `offload_file`, `hydrate_file`, `evict_file`, `compress_file` | Read and write for cloud placement. Recompression requires read and manage. |
-| ADMIN | `stats`, `get_quota`, `analyze_usage`, `find_duplicates`, `verify_integrity`, `cleanup`, `health` | Manage, plus read for statistics, breakdowns and verification. Retention pruning also needs delete. |
+| ADMIN | `stats`, `get_quota`, `analyze_usage`, `find_duplicates`, `verify_integrity`, `cleanup`, `health`, `transfer_diagnostics` | Manage, plus read for statistics, breakdowns and verification. Retention pruning also needs delete. |
 | BACKUP | `backup`, `list_backups`, `restore_backup` | Read and manage. Recovery also needs write. Configure Restic in the host first. |
 
 ### Files, revisions and directories
@@ -86,12 +86,22 @@ These 52 suffixes are available across eight groups. Registration intersects the
 
 Pass an open binary file to `store.save` for large application outputs. To download to a host-selected unused path, call `store.download(path, destination)`. Consume `iter_bytes` to completion for whole-object verification. SDK ranges are capped at 8 MiB. New objects use independently hashed 1 MiB frames, including compressed ranges. Reading a range from a v1 object requires full verification until re-encoded.
 
-Inline MCP writes and download chunks allow 256 KiB of decoded data. Send base64 for binary input. On download, continue with `next_offset` and the first response's `file.sha256` as `expected_sha256`.
+Inline MCP writes use base64 and accept 256 KiB by default.
+For multipart uploads and downloads, hosts can set `inline_transfer_bytes` on
+`Storage` to match their gateway's message budget, up to 8 MiB per part. Upload
+sessions return their part size and the file manager discovers the download
+budget from the tool schema. Allow room for base64 and JSON framing in gateway
+limits. On download, continue with `next_offset` and the first response's
+`file.sha256` as `expected_sha256`.
 
-1. For a larger upload, call `storage_prepare_upload` with `path`, original `size` and lowercase `sha256`. Keep the returned `id` and `part_size`. The reservation lasts 24 hours. The name is checked again on completion.
+1. For a larger upload, call `storage_prepare_upload` with `path`, original `size` and lowercase `sha256`. Keep the returned `id` and `part_size`. Activity renews the reservation. By default, an idle upload is eligible for
+   cleanup after 24 hours. Set `upload_idle_seconds` on the host to choose a
+   different inactivity period. Direct parts share a renewal window so an active
+   upload can keep all earlier parts without updating thousands of deadlines on
+   each request. The name is checked again on completion.
 2. Submit zero-based parts with `storage_upload_part` using `upload_id`, `position` and `data_base64`. Identical repeats are safe. Alternatively prepare with `direct=true` and call `storage_sign_upload_part` for each position. PUT the original part bytes to the returned URL with the exact returned Content-Length. URLs last at most 15 minutes. Keep them private.
 3. After a restart, inspect `storage_transfer_status` by position. Complete with `storage_complete_upload` or cancel with `storage_abort_upload`. Completion reads all parts, verifies the original size and digest, stages the canonical object and commits the name with the final state. A failed verification publishes nothing. Abort and expiry release reservations through cancellation or cleanup. Outstanding PUTs can still write temporary data until their signatures expire.
-4. Inline parts occupy catalog space until closed. Direct parts use separate temporary bucket objects. Both need local scratch space during finalization. Plan for the raw file and a possible encoded copy. Signing avoids relaying the request body through MCP. Completion still reads the staged data and verifies the final object, which can incur transfer costs.
+4. Inline parts occupy catalog space until closed. Direct parts use separate temporary bucket objects. Raw completion streams the durable parts into an unpublished object and rebuilds its index during verification. Requesting compression can require a raw spool and an encoded copy. Signing avoids relaying the request body through MCP. Completion still reads the staged data and verifies the final object, which can incur transfer costs.
 
 URL imports are disabled by default. Set `import_hosts=("files.example.org",)` in trusted Python code to permit exact HTTPS hosts. Supply the expected size and SHA-256. The importer pins a public address, verifies TLS and rejects redirects.
 
@@ -101,13 +111,420 @@ URL imports are disabled by default. Set `import_hosts=("files.example.org",)` i
 
 Local mode stores the catalog and objects under a persistent private root. Set all five [B2 settings](.env.example) in the host environment to use Backblaze's S3-compatible API. Supply the HTTPS S3 origin without a bucket or path. `S3.from_env()` returns `None` if all fields are empty. Incomplete settings fail at startup. The SDK never loads a dotenv file implicitly.
 
-Use a dedicated bucket or provider-enforced prefix and scoped credentials for each application. Permit reading, writing and removing SDK objects including specific versions. Use opaque SDK keys exclusively. Keep the **catalog persistent even in cloud mode**. Losing it loses the mapping between names and objects.
+Use a dedicated bucket or provider-enforced prefix and scoped credentials for each application. Permit reading, writing and removing SDK objects including specific versions. Reserve the namespace for the SDK. By default, payload keys are opaque and the **catalog must persist even in cloud mode**. Enable cloud recovery below to rebuild the file tree after losing the database.
 
 Set `S3(prefix="...", ...)` or `MCP_STORAGE_B2_PREFIX` to place the namespace under a trusted, provider-scoped prefix. A prefix of `apps/example` and namespace `media` store objects under `apps/example/media/`. The prefix is part of the catalog's backend identity. Changing it requires an explicit migration.
 
-- With S3 configured, new unique objects go to the bucket by default. With `hybrid=True`, they start locally. A local catalog can opt into hybrid storage using the same persistent root and a fixed cloud destination. A provider change never silently moves existing data.
+- With S3 configured, new unique objects go to the bucket by default. With `hybrid=True`, they start locally unless cloud recovery is enabled. With both options, the bucket is authoritative and local copies can be pinned or cached. A local catalog can opt into hybrid storage using the same persistent root and a fixed cloud destination. A provider change never silently moves existing data.
 - `store.lifecycle.offload` verifies a remote copy before releasing local content for that digest. `hydrate` pins a verified local original for full and range reads. `evict` verifies the authoritative remote bytes before releasing the replica and its cache entry. Pins are host-local and outside the LRU limit.
 - SQLite suits a single persistent host. For independent replicas, use the same PostgreSQL `database_url`, namespace and cloud configuration. The database role must be able to create and migrate the tables. Local or hybrid primary objects require a shared persistent filesystem. Pin and cache cleanup is local to the host performing it.
+
+### Rebuild the file tree from S3 or Backblaze B2
+
+For storage with an authoritative cloud copy, enable recovery in the host.
+The default recovery layout exposes logical paths and application metadata to
+bucket readers. To protect these fields, configure
+[client-side encryption](#encrypt-a-cloud-namespace). Keep the bucket private,
+grant the SDK permission to list its prefix and keep credentials out of metadata.
+
+```python
+from mcp_storage import S3, Storage
+
+store = Storage(
+    "/var/lib/example",
+    namespace="media",
+    s3=S3.from_env(),
+    cloud_recovery=True,
+)
+```
+
+**First activation** requires read, write and manage access. Stop all writers,
+keep the original database and open that database with the option enabled.
+The SDK streams and verifies each distinct payload, then publishes references
+without uploading the payloads again. This upgrades only that namespace to
+catalog version 3. Use the same option and a single shared catalog for all
+subsequent workers, including readers. Start the management process first.
+An older SDK cannot open an upgraded namespace. A bucket of opaque keys alone
+cannot be imported. Before activating recovery on an existing hybrid store, offload all retained payloads. Activation verifies that every retained object is recoverable.
+
+**After volume loss**, stop the old workers and run the same code with an empty
+catalog, the same namespace, bucket and prefix, and the intended quota. A cold
+open lists the references, validates their checksum and checks the presence and
+stored size of each distinct payload before committing the reconstructed catalog.
+Normal startup checks the state marker without downloading the tree. A download
+checks the entire original SHA-256 before publishing its output. Run
+`store.admin.audit_recovery()` across its pages to verify the whole archive.
+Activation of an existing namespace also verifies the whole archive.
+Independent catalogs must never write the same prefix. A mismatched or damaged
+tree aborts recovery. Restore missing objects before retrying.
+
+Under the namespace, payloads keep their immutable SDK keys. For example,
+`_mcs/v1/files/studio/clip.mp4.json` describes a file and points to its payload.
+`folders/` stores explicit directories and `history/` stores revisions and trash
+under the same `_mcs/v1/` prefix. Oversized keys use `long/` with the original
+path in the record. The SDK preserves supplied string attributes, including
+timestamps or modes set with `set_metadata`. It cannot infer filesystem
+attributes from an arbitrary byte stream.
+
+A change queues affected names in SQL and publishes only their records.
+`_mcs/v1/state.jsonl` normally holds one fixed-size checksum and format header.
+While an update is in progress it also contains the changes needed to replay
+that transaction after a crash. A publication error can follow a local commit.
+Keep the original catalog and reopen it with management access to retry.
+Only remove the original source after successful publication. Account for
+old object versions retained by the provider, including metadata versions.
+
+Recovery restores active and archived files, empty folders, revisions, trash,
+deduplication and used bytes. It excludes credentials, quota configuration,
+open transfers, temporary shares, cleanup queues, caches and scheduled jobs.
+Garbage left by an interrupted upload may remain in the bucket. New objects
+publish a block index whose checksum is recorded in their recovery references.
+A partial read loads that index on demand and verifies only the touched frames.
+For older objects without an index, the first partial read builds one from verified
+bytes when the encoding supports it. A legacy single stream without independent
+frames uses full verification on partial reads. A restored raw object can resume
+from a retained offset and verifies the completed file before publication. Deletions and purges in the SDK update the tree. Keep independent
+Restic snapshots for point-in-time recovery and loss of the bucket itself.
+
+### Encrypt a cloud namespace
+
+Install `mcp-storage[encryption]` and enable the policy in trusted host code
+for a **new cloud namespace**. Each namespace can have its own key provider
+and wrapping-key reference. Provision the 32-byte wrapping key through the
+host's secret store and keep a recoverable copy outside the bucket.
+
+```python
+from mcp_storage import EncryptionPolicy, LocalKeyProvider, S3, Storage
+
+# load_secret_bytes is supplied by the host and returns the raw wrapping key.
+encryption = EncryptionPolicy(
+    LocalKeyProvider({"media-v1": load_secret_bytes("media-v1")}),
+    wrapping_key="media-v1",
+)
+store = Storage(
+    "/var/lib/example",
+    namespace="private-media",
+    s3=S3.from_env(),
+    encryption=encryption,
+)
+```
+
+The SDK compresses eligible originals and seals each frame before uploading it.
+Resuming multipart reuses the captured object identity and wrapped key, so it
+can reuse acknowledged parts without staging a full ciphertext copy. Range reads
+authenticate the required frames before exposing their bytes. Whole downloads
+also verify the original SHA-256 before making the destination visible.
+
+Encryption enables cloud recovery automatically. Logical paths, file data,
+original hashes, application metadata, the publication journal and the range
+indexes are sealed. Bucket listings reveal the storage prefix and namespace, opaque
+identifiers, object sizes, timestamps and standard provider metadata. The
+bootstrap object contains the format and the wrapped key for recovery metadata.
+SQL, pinned replicas, working copies and caches belong to the trusted host and
+can hold plaintext. Protect those volumes according to the host's policy.
+
+To reconstruct after losing the volume, use the same bucket, prefix, namespace
+and key provider with an empty SDK root and catalog. Use `CloudRecovery` with
+the same policy to restore one file without creating a catalog. Run the
+archive audit to verify the payloads across the whole namespace. Copy retained
+files and metadata through the SDK when migrating an existing clear prefix.
+In-place activation on a clear namespace is rejected to avoid a mixed archive.
+
+To select a new wrapping key, supply the old and new key versions to the provider
+and set `wrapping_key` to the new reference. New payloads use that reference.
+Keep earlier versions for existing payloads and in-progress uploads. The catalog
+bootstrap keeps its original wrapping-key version. Removing an earlier key
+requires migrating the archive to a fresh namespace. A custom `KeyProvider`
+can delegate wrapping and unwrapping to a KMS using the supplied binding.
+
+Use authenticated SDK or MCP transfers with this policy. The existing direct
+signed PUT, share and export helpers handle plaintext bucket objects and are
+unavailable for encrypted namespaces. Restic snapshots use their own repository
+encryption and credentials.
+
+### Verify, repair and recover individual files
+
+`store.admin.verify(path)` hashes the authoritative bytes and rechecks the
+current revision. With cloud recovery enabled it also checks the namespace
+marker and the exact remote reference. After an interrupted upload, retry
+`complete_upload` with its original ID to reconcile publication. Repeating
+completion or querying a completed upload in recovery mode rereads the
+payload. A successful check covers this revision only.
+
+The following operations belong to the trusted Python host. Do not expose
+arbitrary local paths through MCP. For a read-only rescue, use the same S3
+prefix and namespace as the original store. No source database is needed.
+
+```python
+from pathlib import Path
+from mcp_storage import CloudRecovery
+
+with CloudRecovery(namespace="productions", s3=s3) as rescue:
+    rescue.restore_file("films/final.mp4", Path("/restore/final.mp4"), expected_sha256=known_digest)
+    report = rescue.salvage(Path("/restore/new-sdk-root"))
+```
+
+- `restore_file` reads one reference and verifies the decoded content before
+  publishing at an unused path in an existing directory. Pass `version_id` for
+  a historical revision with its recorded logical path. An independent SHA-256
+  is optional with an intact marker and mandatory if the marker is missing.
+  A single-file restore does not validate unrelated mappings.
+- `salvage` creates a **new offline** root. Reopen it with
+  `Storage(root, namespace="productions")` without S3. It keeps valid entries,
+  verifies each distinct stored object and recreates its indexes. Inspect
+  `salvage.jsonl` for rejected keys and the summary. Counts include folders
+  and revisions. A missing reference has no name to report. A false
+  `checksum_matches` means the tree is unconfirmed or incomplete. A true
+  value checks mappings only, so also check `rejected`. Never promote a
+  partial root automatically. Both rescue operations reject a pending journal
+  or invalid state. Provider or disk failures may interrupt the operation.
+  Use a new destination after investigating a failed attempt.
+
+With the original SQL catalog still available, audit it in pages. This needs
+READ and MANAGE. Repairs also require WRITE.
+
+```python
+cursor = None
+while True:
+    page = store.admin.audit_recovery(limit=50, cursor=cursor)
+    for item in page.items:
+        if item.issues:
+            print(item.kind, item.name, item.issues)
+    cursor = page.next_cursor
+    if cursor is None:
+        print("Remote mapping checksum matches", page.tree_matches)
+        break
+```
+
+Every page verifies referenced payloads, sharing work for repeated blobs on
+that page. Only the last page scans all remote mappings for missing or extra
+entries. Restart if the catalog changes. Use `repair=True` to recreate missing
+or malformed JSON references from matching SQL fingerprints, rebuild frame
+indexes, and restore missing payloads from hydrated originals. Alternatively,
+`store.admin.repair_file(path, source=original)` accepts a host-selected file.
+Repair snapshots that input locally, checks the exact original digest, codec
+and encoded length, uses conditional provider writes and verifies the result.
+Allow scratch space for the original and its encoded copy. Inspect `repaired`
+and unresolved `issues`. A conflicting JSON object, an existing damaged payload
+or an unsupported conditional write requires operator intervention. No repair
+deletes extra remote keys. Run a fresh audit and a clean restore drill before
+relying on a repaired backup.
+
+**Releasing local files** is explicit. With recovery enabled, `lifecycle.evict`
+and `store.lifecycle.release_source(path, original, expected_sha256=digest)`
+check the whole mapping tree and the selected payload before removal. They do
+not reread unrelated payloads. Eviction removes a hydrated replica. Releasing
+a source requires READ, MANAGE and DELETE, an active cloud revision and a
+single-link regular file outside the SDK root. Stop writers and use a private
+directory. The SDK checks the digest and file identity, then isolates the name
+before unlinking it. After an interruption, `store.admin.cleanup()` uses the
+local release journal to verify the remote revision and finish the interrupted
+operation. If either copy has changed, it reports the error and retains the
+original. Automatic release requires a separate explicit watch option.
+
+### Adaptive transfers
+
+A `Storage` instance shares request admission across simultaneous uploads, indexed
+downloads, large raw reads and batches of recovery metadata. Start at one
+request and refill slots as requests finish. The policy checks aggregate
+throughput, confirms marginal gains, and backs off after sustained slowdown or
+provider throttling. Available CPU and memory determine the request and file
+preparation budgets. Power-saving and metered connections lower concurrency.
+Ordered reads reserve room for buffered results. A route change discards stale
+measurements. Temporary provider cooldowns honor `Retry-After`. Interrupted
+ranges keep making progress across request retries. Repeated stalls return
+control to the caller or persistent queue. Explicit deadlines still apply.
+
+Admission rotates between waiting files. When the first part cannot fit in
+memory, one smaller request can pass before the pool drains for that part.
+For requests with a known size and deadline, the pool estimates completion
+from outstanding bytes, throughput and latency before dispatch. Estimates
+are conservative and cannot interrupt a provider call already in progress.
+Overlapping reads of the same stored ranges, verification and repair calls
+can share work within an instance. A completed call is never cached as proof
+for a later verification.
+
+The default sampler uses CPU affinity, cgroup v2 limits inherited by the worker,
+available RAM and the default route where measurable. Pass a callable as
+`transfer_environment` to supply a `TransferEnvironment` with your own CPU
+count, memory budget in bytes, route identifier, online state and metered or
+power-saving flags. The SDK samples at most once per second. Memory limits
+guide admission and sizing. A single transfer unit, SDK buffers and decoder
+allocations still need RAM.
+
+- Pass bytes or an ordinary binary file positioned at zero to avoid a full
+  temporary copy. File identity and timestamps are checked before publication.
+  Non-seekable input needs a spool. Hybrid offload reuses the encoded file.
+  Scratch writes account for filesystem allocation units and concurrent
+  reservations on the same volume. Automatic compression falls back to raw
+  when it cannot allocate scratch space.
+- S3 uploads use native resumable multipart when the stored object exceeds the
+  adaptive part size. Retrying the same path and content reuses the saved part
+  layout and acknowledged parts. The SDK verifies the complete object before
+  publishing its name. Run cleanup to abort abandoned sessions after their 24-hour grace
+  period. Configure the bucket to expire orphaned multipart uploads after a
+  longer interval in case a process dies before saving the provider session ID.
+- Downloads and hydration keep private `.mcs-download-*` directories beside
+  their destinations until successful publication. Retry with the same path
+  and revision. The SDK rechecks local receipts, truncates damaged tails, then
+  requests missing ranges of indexed remote objects. Legacy and local inputs
+  can require rereading the prefix. The final SHA-256 covers the entire file.
+  Keep destination directories private. Cancellation retains partial bytes
+  for resumption. Remove abandoned partial directories only after stopping
+  their workers.
+- For synchronous calls, use `with controlled(cancel=event, timeout=seconds,
+  progress=callback):` from `mcp_storage`. Progress reports the cumulative
+  acknowledged bytes for multipart uploads or verified bytes for downloads.
+  Cancellation and deadlines apply between work units. An in-flight provider
+  call may finish first.
+
+Interrupted ranged reads retain the received prefix for the next attempt in
+the same request. Only complete authenticated ranges are checkpointed for
+restart. Transfer diagnostics expose elapsed time to first received bytes,
+live throughput, bytes supplied to upload writers, received bytes, confirmed
+upload bytes and requests stalled for at least 30 seconds. These counters
+measure SDK activity, including retries. Provider calls can still block until
+their own timeouts. Progress samples can open more slots before completion.
+Idle capacity decays every 15 seconds and resets after two minutes.
+
+### Persistent host transfer queue
+
+The trusted host schedules files and drives the queue. No background daemon
+starts on import. By default, the queue stores local paths in SQLite under a
+private, persistent root. Use one root per host and catalog. These paths stay
+outside the MCP tool surface.
+
+To share jobs and watch cursors across workers on different hosts, set the
+same `shared_job_group` on each `Storage` instance, alongside the same PostgreSQL
+`database_url`, namespace and provider configuration. Mount job source and
+restore directories at identical absolute paths for all workers. The filesystem
+must report stable file and directory identities across those mounts. The
+database role needs permission to create the group's schema. A replacement
+worker can claim interrupted jobs and regenerate any host-local working files
+it needs. Existing SQLite jobs stay in their original queue.
+
+```python
+from pathlib import Path
+from mcp_storage import JobState
+
+# Schedule once. Retain the job ID in the host if needed.
+job = store.jobs.enqueue_upload("studio/clip.mp4", Path("/workspace/clip.mp4"))
+
+# Run this from the host worker on each tick, including after a restart.
+for result in store.jobs.run_pending(limit=100, timeout=300):
+    if result.state == JobState.FAILED:
+        print(result.id, result.error)
+
+if store.jobs.status(job.id).state == JobState.DONE:
+    store.jobs.enqueue_download("studio/clip.mp4", Path("/exports/clip.mp4"))
+```
+
+Use existing parent directories and unused destinations. Queue uploads use the
+same storage tier as `save`. The runner needs manage, read and write permissions.
+`list_jobs(limit=100, after=last_id)` pages through retained jobs. Use
+`cancel(id)` for cooperative cancellation and `retry(id)` to requeue a waiting,
+cancelled or failed job. A changed input or unexpected destination revision
+fails safely. Queue workers renew a 60-second lease. A native upload lease can
+defer a restart by up to ten minutes. The queue prioritizes partially confirmed
+transfers and alternates between resumed, new and delayed work. Transient failures and resource deferrals remain scheduled with backoff.
+Conflicts, bad input and failed integrity checks surface as terminal errors.
+Jobs report attempts, counted failures and the exception class. The
+transfer queue itself never deletes the original source.
+
+During retries the host reuses a digest for an unchanged regular file and
+retains a checksummed block index plus any compressed representation in
+`work/<namespace>/<job-id>`. The original must remain available until commit.
+Changed scratch files trigger re-encoding. Uploaded data is verified against
+the original digest. Success and cancellation discard the work directory.
+For a terminal failure, `jobs.discard_work(id)` frees scratch space without
+removing the source. Keep work files and the queue private.
+
+Inspect `store.admin.transfer_diagnostics()` or the manage-only MCP tool
+`storage_transfer_diagnostics` for concurrent requests, outstanding and buffered
+bytes, throughput, latency, cooldown, retries and reuse. Counts cover admitted
+operations and can include verification reads. They are not a provider bill.
+Enable DEBUG on `mcp_storage.adaptive` and `mcp_storage.jobs` for operation and
+request IDs, attempts and durations without file names, URLs or content.
+
+### Upload policies and recurring folder backups
+
+```python
+from pathlib import Path
+from mcp_storage import UploadPolicy
+
+job = store.jobs.enqueue_upload(
+    "films/current.mp4", Path("/workspace/current.mp4"), policy=UploadPolicy.VERSIONED
+)
+```
+
+| UploadPolicy | Behavior on an existing active destination |
+| --- | --- |
+| `CREATE_ONLY` (default) | Refuse an occupied path, even on retry of a conflicting job. |
+| `SKIP_UNCHANGED` | Verify matching bytes and reuse them. Reject different content. |
+| `VERSIONED` | Verify and reuse identical content or replace while retaining earlier revisions. |
+| `LATEST_ONLY` | After verifying the current copy, remove earlier logical versions of this lineage, even on an identical upload. |
+
+All four create missing files. The last two also require DELETE. Scheduling
+captures the destination revision and a write generation. A destination that
+changes and then returns to the same content still triggers a conflict. A receipt committed with the catalog lets a retry reconcile its own
+upload after a crash. A verification failure leaves earlier revisions intact.
+History cleanup affects neither other names sharing a blob nor independent
+Restic snapshots. Unreferenced payloads follow ordinary garbage collection.
+Allow quota for both revisions until the new one has been verified.
+
+```python
+from threading import Event
+
+watch = store.backups.watch(
+    source=Path("/workspace/productions"),
+    destination="productions",
+    versioning=True,
+    interval_seconds=300,
+    delete_remote=False,
+    release_local=False,
+    exclude=["**/node_modules/**", "**/.cache/**", "**/*.tmp"],
+)
+# On a host timer, advance each due scan, then run eligible transfers.
+results = store.backups.run_pending(limit=100, timeout=300)
+status = store.backups.status(watch)
+
+# Alternatively run this in a dedicated worker and signal stop.set() on shutdown.
+stop = Event()
+# store.backups.run_loop(stop, poll_seconds=5, limit=100, timeout=300)
+```
+
+- The host grants MANAGE, READ, WRITE and DELETE and owns the worker. No
+  background daemon starts on registration. Watches and their cursors use
+  the persistent job database. Keep each source separate from the SDK root.
+  The scanner can reconnect an existing file after verifying its archived bytes
+  against the source. It reports a conflict when the existing file differs.
+  Repeating the same registration returns its ID.
+- Each tick advances a page per selected watch and pumps the shared job queue.
+  The timeout applies to the transfer pass. Stop requests take effect between
+  ticks. `scan(watch, limit=100, force=True)` advances discovery without
+  running jobs. Repeat while it returns false. The interval starts after a
+  full pass. Discovery persists the names in each directory and walks them in
+  pages. Changes to individual entries leave the scan cursor intact. New names
+  discovered after the inventory are picked up on the next pass.
+- Discovery polls ordinary files and directories, including empty folders.
+  It skips symlinks, reports unsupported names and continues scanning siblings.
+  Case-sensitive exclusions match relative paths. Device, inode, size and
+  timestamps identify new revisions.
+  A newer revision supersedes a queued older one. Running jobs recheck the
+  source. Set `versioning=False` for latest-only retention.
+- Inspect `status.error` for a discovery or cleanup error and `jobs.list_jobs()`
+  for job details. A broken source or a failed release leaves other watched
+  files eligible for processing.
+  `unwatch(watch)` stops discovery and cleanup. Existing jobs remain scheduled.
+- By default both originals and remote copies remain independent. Explicit
+  `delete_remote=True` moves only matching linked files to the catalog trash
+  after a completed scan and a second absence check. Empty remote directories
+  remain. Explicit `release_local=True` instead removes verified local originals
+  on a recovery-enabled cloud store. These options are mutually exclusive.
+  Use private, stable source directories. Stop writers before releasing files.
+- For manual batches use `lifecycle.evict_many(paths)` or
+  `lifecycle.release_sources([(path, original, digest), ...])`. The items share
+  a single tree check. Each file gets its own revision and payload checks. A failure stops the batch and leaves earlier releases in effect.
 
 ### Capacity and recovery
 
@@ -198,6 +615,36 @@ mise run check
 
 The gate runs Ruff, strict mypy, pytest and the package build. Tests use synthetic data, temporary roots, in-memory MCP sessions and a loopback S3 emulator. Install Restic to run recovery tests. Set `MCS_TEST_POSTGRES` to a **disposable** PostgreSQL database to repeat the contract suite on both engines. CI includes both. No production credentials are needed.
 
+Replay the Look Contents workload against disposable loopback S3 with synthetic
+bytes. The test restores 339 files in eight folders, verifies all 38,673,558
+bytes and reports concurrency, elapsed time and read latency percentiles.
+The example adds 300 ms to each read and 1,500 ms to every twentieth read.
+
+```sh
+MCS_DELAY_MS=300 MCS_TAIL_MS=1500 uv run --locked --all-extras pytest -q -s tests/test_workload.py
+```
+
+The qualification tests in `tests/test_qualification*.py` cover recovery after
+process loss, conflicting updates, watched folders, resource pressure, HTTP
+interruptions, and the publication and restoration of verified payloads. CI
+runs the bounded cases. Known gaps use strict pytest expected failures.
+Remove the marker when the corresponding guarantee is implemented.
+The [qualification matrix](tests/QUALIFICATION.md) maps the failures to the
+workflows and describes how to reproduce them.
+
+Run the 20 GiB multipart interruption and cold restore test on a disk-backed
+temporary directory with at least 49 GiB available for either mode. This test uses a loopback
+S3 fixture, traverses more than one page of confirmed upload parts, and checks
+the SHA-256 of the full restored file. It runs in clear and encrypted modes,
+including a bounded range read after reconstruction. Its large files are removed
+when the test exits.
+
+```sh
+test_scratch=$(mktemp -d "$PWD/.mcs-qualification.XXXXXX")
+MCS_RUN_LARGE=1 uv run --locked --all-extras pytest -q -s \
+  tests/test_qualification_large_file.py -k 20-gib --basetemp "$test_scratch"
+```
+
 ## Optional File Manager
 
 The File Manager uses React Finder for its paginated explorer. It calls the storage tools
@@ -276,12 +723,15 @@ packaged HTML with a fresh build. An explicit `document` still mounts custom HTM
 Enable the file, directory, transfer, versioning and sharing groups as appropriate.
 The manager offers list and grid views, catalog search, file and directory
 management, verified transfers, trash, versions and revocable cloud links when the
-underlying tools are available. Uploads can be resumed with the upload ID and the
+underlying tools are available. Uploads adjust part concurrency based on the
+browser's resources and observed throughput. Resume with the upload ID and the
 original file. To allow direct B2 uploads, register the B2 origin in
 `connect_domains` and configure CORS on the bucket for the browser or widget origin.
-Use signed links for large cloud downloads. Buffered downloads are limited to
-32 MiB. A browser supporting the File System Access API can stream larger local
-downloads. Preview support is limited to bounded image, audio, video and text files.
+Use signed links for large cloud downloads. Browser downloads fetch ranges
+concurrently and verify their ordered SHA-256. Buffered downloads use a budget
+derived from device memory when available. A browser supporting the File System
+Access API can stream larger local downloads. Preview support is limited to
+bounded image, audio, video and text files.
 
 Right-click a file, folder or the folder background in list or grid view to open
 its context menu. Shift+F10 or the Menu key opens the same menu from a focused

@@ -21,6 +21,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, Response
 
 from .model import Invalid
+from .payload import INLINE_LIMIT, MAX_RANGE
 
 _ACTIONS = frozenset(
     [
@@ -94,10 +95,19 @@ def _catalog_actions(names: set[str], prefix: str, direct_upload: bool) -> list[
     )
 
 
+def _download_budget(tools: dict[str, dict[str, Any]], prefix: str) -> dict[str, int]:
+    props = tools.get(prefix + "download_file", {}).get("properties", {})
+    maximum = props.get("length", {}).get("maximum")
+    if type(maximum) is int and INLINE_LIMIT < maximum <= MAX_RANGE:
+        return {"download_chunk_bytes": maximum}
+    return {}
+
+
 def _source_manifest(
-    source: CatalogSource | FileSource, names: set[str], direct_upload: bool
+    source: CatalogSource | FileSource, tools: dict[str, dict[str, Any]], direct_upload: bool
 ) -> dict[str, Any]:
     base = {"id": source.id, "label": source.label, "root_label": source.root_label}
+    names = set(tools)
     if isinstance(source, CatalogSource):
         actions = _catalog_actions(names, source.prefix, direct_upload)
         return {
@@ -107,6 +117,7 @@ def _source_manifest(
             "available": "list_files" in actions,
             "unavailable": source.unavailable,
             "actions": actions,
+            **_download_budget(tools, source.prefix),
         }
     return {
         **base,
@@ -212,14 +223,14 @@ def register_file_manager(
 
     async def open_file_manager() -> dict[str, Any]:
         """Open an interactive explorer for this application's files and folders."""
-        names = {tool.name for tool in await server.list_tools()}
+        tools = {tool.name: tool.inputSchema for tool in await server.list_tools()}
         if configured_sources is None:
-            actions = _catalog_actions(names, prefix, bool(domains))
+            actions = _catalog_actions(set(tools), prefix, bool(domains))
             if "list_files" not in actions:
                 raise ToolError("File browsing is unavailable for this registration")
-            return {"prefix": prefix, "actions": actions}
+            return {"prefix": prefix, "actions": actions, **_download_budget(tools, prefix)}
         locations = [
-            _source_manifest(source, names, bool(domains)) for source in configured_sources
+            _source_manifest(source, tools, bool(domains)) for source in configured_sources
         ]
         available = {source["id"] for source in locations if source["available"]}
         if not available:
@@ -236,7 +247,7 @@ def register_file_manager(
                 }
                 for copy in configured_copies
                 if {copy.source, copy.destination} <= available
-                and {copy.submit_tool, copy.status_tool} <= names
+                and {copy.submit_tool, copy.status_tool} <= tools.keys()
             ],
         }
 

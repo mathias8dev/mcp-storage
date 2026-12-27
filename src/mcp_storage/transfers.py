@@ -8,8 +8,7 @@ import socket
 import ssl
 import time
 from collections.abc import Iterator
-from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -22,6 +21,7 @@ from .model import (
     Compression,
     Conflict,
     FileInfo,
+    Forbidden,
     IntegrityError,
     Invalid,
     Missing,
@@ -31,9 +31,14 @@ from .model import (
 )
 from .payload import BLOCK, consume
 from .schema import parts, transfers
+from .staging import Reserved
 
 if TYPE_CHECKING:
     from .storage import Storage
+
+
+_SIGNED_SECONDS = 900
+_STAGE_GRACE = 60
 
 
 class State(StrEnum):
@@ -154,6 +159,33 @@ class Transfers:
             raise Conflict("Upload is closed")
         return upload
 
+    def _stage_deadlines(self, c: sa.Connection, t: Upload, *, after: int, extend: bool) -> None:
+        for start in range(0, t.count, 250):
+            keys = [t.key(pos) for pos in range(start, min(t.count, start + 250))]
+            adjust = garbage.c.after < after if extend else garbage.c.after > after
+            c.execute(
+                garbage.update()
+                .where(garbage.c.space == self.space, garbage.c.key.in_(keys), adjust)
+                .values(after=after)
+            )
+
+    def _touch(self, c: sa.Connection, t: Upload) -> Upload:
+        idle = self.s._upload_idle_seconds
+        expires = int(time.time()) + idle
+        if t.state != State.OPEN or expires <= t.expires:
+            return t
+        if t.direct:
+            # Add renewal headroom so thousands of signed parts only need a
+            # deadline update once per window, even while the upload is active.
+            expires += idle // 2
+            self._stage_deadlines(c, t, after=expires + _STAGE_GRACE, extend=True)
+        c.execute(
+            transfers.update()
+            .where(transfers.c.space == self.space, transfers.c.id == t.id)
+            .values(expires=expires)
+        )
+        return replace(t, expires=expires)
+
     def prepare(
         self,
         path: str,
@@ -162,16 +194,18 @@ class Transfers:
         direct: bool = False,
         compression: Compression = Compression.NONE,
     ) -> Upload:
-        """Reserve bytes for 24 hours. Choose direct for signed S3 PUT parts."""
+        """Reserve bytes for a resumable upload until its inactivity deadline."""
         self.s._require(Permission.WRITE)
         _identity(sha256, size)
         logical(path)
         if direct:
+            if self.db.encrypted:
+                raise Forbidden("Use a verified SDK or MCP upload for an encrypted namespace")
             self.s._require(Permission.SHARE)
             if not self.s.cloud:
                 raise Invalid("Direct PUT requires cloud storage")
             self._signer_available()
-        unit = max(8 * BLOCK, (size + 9999) // 10000) if direct else BLOCK // 4
+        unit = self.s._pool.part_size(size) if direct else self.s._inline_transfer_bytes
         ident = uuid4().hex
         with self.db.transaction() as c:
             self.db.check_slot(c, path)
@@ -188,7 +222,7 @@ class Transfers:
                     part_size=unit,
                     direct=direct,
                     state=State.OPEN.value,
-                    expires=int(time.time()) + 86400,
+                    expires=int(time.time()) + self.s._upload_idle_seconds,
                     compression=Compression(compression).value,
                 )
             )
@@ -212,6 +246,7 @@ class Transfers:
                 )
             elif data != current:
                 raise Conflict("Part already contains different bytes")
+            self._touch(c, t)
         return {"position": position, "bytes": len(data)}
 
     @staticmethod
@@ -224,36 +259,28 @@ class Transfers:
     def sign_part(self, upload_id: str, position: int) -> Put:
         """Obtain a short-lived URL for one PUT with the exact returned Content-Length."""
         self.s._require(Permission.WRITE, Permission.SHARE)
+        if self.db.encrypted:
+            raise Forbidden("Direct staging is unavailable for an encrypted namespace")
         config = self.s._s3
         if not config:
             raise Invalid("No cloud destination configured")
-        with self.db.transaction() as c:
+        from .multipart import client_for
+
+        with client_for(config) as client, self.db.transaction() as c:
             t = self._get(c, upload_id)
             if not t.direct:
                 raise Invalid("This upload uses inline parts")
             length = t.length(position)
+            t = self._touch(c, t)
             key = t.key(position)
+            now = int(time.time())
+            ttl = min(_SIGNED_SECONDS, t.expires - now)
+            if ttl <= 0:
+                raise Missing("Expired upload")
             if not c.scalar(
                 sa.select(garbage.c.key).where(garbage.c.space == self.space, garbage.c.key == key)
             ):
-                self.db.queue(c, key, t.expires - int(time.time()) + 60, True)
-        from botocore.config import Config  # type: ignore[import-untyped]
-        from botocore.session import get_session  # type: ignore[import-untyped]
-
-        with closing(
-            get_session().create_client(
-                "s3",
-                region_name=config.region,
-                endpoint_url=config.endpoint,
-                aws_access_key_id=config.key_id,
-                aws_secret_access_key=config.application_key,
-                config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
-            )
-        ) as client:
-            now = int(time.time())
-            ttl = min(900, t.expires - now)
-            if ttl <= 0:
-                raise Missing("Expired upload")
+                self.db.queue(c, key, t.expires - now + _STAGE_GRACE, True)
             url = client.generate_presigned_url(
                 "put_object",
                 Params={
@@ -270,12 +297,10 @@ class Transfers:
         self.s._require(Permission.WRITE)
         if not 1 <= limit <= 100 or position < 0:
             raise Invalid("Invalid transfer page")
-        with self.db.engine.connect() as c:
+        with self.db.locked() as c:
             t = self._get(c, upload_id, require_open=False)
             end = min(t.count, position + limit)
-            if t.state != State.OPEN:
-                return Progress(t, t.count, [], None)
-            if not t.direct:
+            if t.state == State.OPEN and not t.direct:
                 received = list(
                     c.scalars(
                         sa.select(parts.c.position)
@@ -288,13 +313,18 @@ class Transfers:
                         .order_by(parts.c.position)
                     )
                 )
+        if t.state != State.OPEN:
+            if t.state == State.COMPLETED and self.db.recovery:
+                self._confirmed(t)
+            return Progress(t, t.count, [], None)
         if t.direct:
             op = self.s._objects.op
-            received = [
-                i
-                for i in range(position, end)
-                if op.exists(t.key(i)) and op.stat(t.key(i)).content_length == t.length(i)
-            ]
+
+            def inspect(i: int) -> tuple[int | None, int]:
+                found = op.exists(t.key(i)) and op.stat(t.key(i)).content_length == t.length(i)
+                return (i if found else None), 1
+
+            received = [i for i in self.s._pool.map(range(position, end), inspect) if i is not None]
         return Progress(t, t.count, received, end if end < t.count else None)
 
     def _finish(self, c: sa.Connection, t: Upload, state: State) -> None:
@@ -306,18 +336,8 @@ class Transfers:
         c.execute(parts.delete().where(parts.c.space == self.space, parts.c.id == t.id))
         # Keep cleanup reservations until outstanding PUT capabilities expire.
         if t.direct:
-            deadline = int(time.time()) + 960
-            for start in range(0, t.count, 250):
-                keys = [t.key(n) for n in range(start, min(t.count, start + 250))]
-                c.execute(
-                    garbage.update()
-                    .where(
-                        garbage.c.space == self.space,
-                        garbage.c.key.in_(keys),
-                        garbage.c.after > deadline,
-                    )
-                    .values(after=deadline)
-                )
+            deadline = int(time.time()) + _SIGNED_SECONDS + _STAGE_GRACE
+            self._stage_deadlines(c, t, after=deadline, extend=False)
 
     def abort(self, upload_id: str) -> dict[str, bool]:
         """Cancel an unfinished upload and release its reservation."""
@@ -360,23 +380,37 @@ class Transfers:
             for row in rows:
                 yield bytes(row.body)
 
+    def _confirmed(self, t: Upload) -> FileInfo:
+        with self.db.engine.connect() as c:
+            current = self.db.lookup(c, t.path)
+        if current.info.sha256 != t.digest or current.info.size != t.size:
+            raise Conflict("Completed file has changed")
+        self.s._verify_record(current)
+        return current.info
+
     def complete(self, upload_id: str) -> FileInfo:
         """Verify all bytes and atomically publish this upload at its reserved name."""
         self.s._require(Permission.WRITE)
-        with self.db.engine.connect() as c:
-            t = self._get(c, upload_id, require_open=False)
-            if t.state == State.COMPLETED:
-                current = self.db.lookup(c, t.path).info
-                if current.sha256 == t.digest:
-                    return current
-                raise Conflict("Completed file has changed")
-            if t.state != State.OPEN:
-                raise Conflict("Upload was cancelled")
+        # A previous attempt can commit SQL and fail before publishing the
+        # cloud tree. Enter through the writer path so the outbox is retried.
+        with self.db.transaction() as c:
+            t = self._touch(c, self._get(c, upload_id, require_open=False))
+        if t.state == State.COMPLETED:
+            return self._confirmed(t)
+        if t.state != State.OPEN:
+            raise Conflict("Upload was cancelled")
 
         def verified() -> Iterator[bytes]:
             sha = hashlib.sha256()
             count = 0
+            interval = min(self.s._upload_idle_seconds / 4, _SIGNED_SECONDS)
+            next_touch = time.monotonic() + interval
             for chunk in self._chunks(t):
+                clock = time.monotonic()
+                if clock >= next_touch:
+                    with self.db.locked() as c:
+                        self._touch(c, self._get(c, t.id))
+                    next_touch = clock + interval
                 count += len(chunk)
                 if count > t.size:
                     raise IntegrityError("Upload exceeds declared size")
@@ -385,7 +419,12 @@ class Transfers:
             if count != t.size or sha.hexdigest() != t.digest:
                 raise IntegrityError("Upload size or SHA-256 mismatch")
 
-        return self.s._save(t.path, _Reader(verified()), t.compression, None, t.id)
+        source = (
+            Reserved(t.digest, t.size, verified)
+            if t.compression == Compression.NONE
+            else _Reader(verified())
+        )
+        return self.s._save(t.path, source, t.compression, None, t.id)
 
     def import_url(
         self,

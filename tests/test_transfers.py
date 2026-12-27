@@ -1,6 +1,8 @@
 import hashlib
 import io
 import socket
+import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -68,6 +70,31 @@ def test_failed_digest_cancel_expiry_and_permissions(factory, monkeypatch):
     assert s.admin.quota().reserved_bytes == 0
 
 
+def test_active_inline_upload_renews_until_completion(factory, monkeypatch):
+    from mcp_storage import transfers
+
+    clock = 1000
+    monkeypatch.setattr(
+        transfers, "time", SimpleNamespace(time=lambda: clock, monotonic=time.monotonic)
+    )
+    store = factory(upload_idle_seconds=15)
+    data = b"a" * (256 * 1024) + b"b"
+    tx = store.transfers
+    upload = tx.prepare("growing", len(data), digest(data))
+    clock += 12
+    tx.put(upload.id, 0, data[:-1])
+    assert tx.status(upload.id).upload.expires == clock + 15
+    clock += 12
+    assert clock > upload.expires
+    tx.put(upload.id, 1, data[-1:])
+    assert tx.complete(upload.id).sha256 == digest(data)
+    idle = tx.prepare("idle", 1, digest(b"x"))
+    clock = idle.expires
+    assert store.admin.cleanup()["transfers"] == 2
+    with pytest.raises(Missing):
+        tx.status(idle.id)
+
+
 def test_import(factory, monkeypatch):
     s = factory(import_hosts=["files.example.org"])
     url = "https://files.example.org/upload?token=redacted"
@@ -100,3 +127,28 @@ def test_import(factory, monkeypatch):
         assert not s.exists("image")
     response.read = io.BytesIO(b"img").read
     assert fetch(url).sha256 == digest(b"img")
+
+
+def test_raw_assembly_does_not_spool_and_dedup_still_checks_bytes(factory, monkeypatch):
+    from mcp_storage import staging
+
+    store = factory()
+    uploads = store.transfers
+    data = b"media" * 160000
+
+    def no_spool(*args, **kw):
+        pytest.fail("raw transfer requested a full temporary file")
+
+    monkeypatch.setattr(staging.tempfile, "TemporaryFile", no_spool)
+    for name in ["first", "second", "bad"]:
+        t = uploads.prepare(name, len(data), digest(data))
+        for i in range(t.count):
+            part = data[i * t.part_size : (i + 1) * t.part_size]
+            uploads.put(t.id, i, b"x" * len(part) if name == "bad" else part)
+        if name == "bad":
+            with pytest.raises(IntegrityError):
+                uploads.complete(t.id)
+            assert not store.exists(name)
+        else:
+            assert uploads.complete(t.id).sha256 == digest(data)
+            assert store.read(name) == data

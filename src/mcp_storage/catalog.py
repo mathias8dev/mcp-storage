@@ -1,17 +1,20 @@
-"""Version 2 catalog. Every change of a logical name holds the namespace lock."""
+"""Logical catalog. Every change of a logical name holds the namespace lock."""
 
+import hashlib
 import json
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection, RowMapping
 
 from . import schema as v2
+from .encryption import KeyUnavailable, WrappedKey
 from .model import (
     Codec,
     Conflict,
@@ -24,6 +27,9 @@ from .model import (
     metadata_json,
 )
 from .schema import backup_leases, folders, history, policy, shares
+
+if TYPE_CHECKING:
+    from .recovery import Recovery
 
 schema = sa.MetaData()
 spaces = sa.Table(
@@ -52,6 +58,7 @@ files = sa.Table(
     sa.Column("path", sa.String(1024), primary_key=True),
     sa.Column("digest", sa.String(64), nullable=False),
     sa.Column("lineage", sa.String(32), nullable=False),
+    sa.Column("generation", sa.String(32), nullable=True),
     sa.Column("meta", sa.Text, nullable=False),
     sa.Column("archived", sa.Boolean, nullable=False),
     sa.ForeignKeyConstraint(["space", "digest"], ["mcs_blobs.space", "mcs_blobs.digest"]),
@@ -74,6 +81,15 @@ class Record:
     info: FileInfo
     key: str
     lineage: str = ""
+    encryption: WrappedKey | None = None
+
+    def revision(self) -> str:
+        # Bind a queued write to the exact catalog entry, including lineage and metadata.
+        item = asdict(self)
+        del item["encryption"]
+        if self.encryption is not None:
+            item["encryption"] = self.encryption.json()
+        return hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()
 
 
 def record(row: RowMapping) -> Record:
@@ -90,13 +106,17 @@ def record(row: RowMapping) -> Record:
         ),
         row["key"],
         row["lineage"],
+        WrappedKey.parse(json.loads(row["encryption"])) if row.get("encryption") else None,
     )
 
 
 def upgrade(c: Connection, pg: bool) -> None:
     """Upgrade all v1 namespaces atomically under the schema creation lock."""
     v2.schema.create_all(c)
-    if "lineage" in {col["name"] for col in sa.inspect(c).get_columns(files.name)}:
+    present = {col["name"] for col in sa.inspect(c).get_columns(files.name)}
+    if "generation" not in present:
+        c.exec_driver_sql("ALTER TABLE mcs_files ADD COLUMN generation VARCHAR(32)")
+    if "lineage" in present:
         return
     c.exec_driver_sql("ALTER TABLE mcs_files ADD COLUMN lineage VARCHAR(32)")
     c.exec_driver_sql("ALTER TABLE mcs_files ADD COLUMN meta TEXT NOT NULL DEFAULT '{}'")
@@ -122,8 +142,16 @@ class Catalog:
         *,
         local_origin: str | None = None,
         quota: int | None = None,
+        cloud_recovery: bool = False,
+        encrypted: bool = False,
+        on_create: Callable[[], None] | None = None,
     ):
         self.space = space
+        self.backend = backend
+        self.recovery: Recovery | None = None
+        self._cloud = backend.startswith("s3:")
+        self._cloud_recovery = cloud_recovery
+        self.encrypted = encrypted
         if database_url:
             url = sa.make_url(database_url)
             if url.get_backend_name() != "postgresql":
@@ -154,10 +182,23 @@ class Catalog:
                 )
             row = c.execute(sa.select(spaces).where(spaces.c.space == space)).first()
             if row is None:
-                c.execute(spaces.insert().values(space=space, backend=backend, version=2))
-            elif row.version != 2 or row.backend not in (backend, local_origin):
+                if on_create is not None:
+                    on_create()
+                c.execute(
+                    spaces.insert().values(
+                        space=space, backend=backend, version=4 if encrypted else 2
+                    )
+                )
+            elif row.version == 4 and not encrypted:
+                raise KeyUnavailable("Reopen the namespace with its encryption policy")
+            elif encrypted and row.version != 4:
+                raise Conflict("Migrate the existing namespace before enabling encryption")
+            elif row.version not in ((2, 3, 4) if cloud_recovery else (2,)) or row.backend not in (
+                backend,
+                local_origin,
+            ):
                 raise Conflict("Catalog provider or schema version mismatch")
-            elif row.backend != backend:
+            elif row.backend != backend and not self._cloud_recovery:
                 c.execute(spaces.update().where(spaces.c.space == space).values(backend=backend))
             current = c.execute(sa.select(policy).where(policy.c.space == space)).first()
             if current is None:
@@ -171,23 +212,95 @@ class Catalog:
         self.scoped = files.c.space == space
         self.joined = (
             sa.select(
-                files, blobs.c.key, blobs.c.remote, blobs.c.codec, blobs.c.size, blobs.c.stored_size
+                files,
+                blobs.c.key,
+                blobs.c.remote,
+                blobs.c.codec,
+                blobs.c.size,
+                blobs.c.stored_size,
+                v2.crypto_objects.c.envelope.label("encryption"),
             )
-            .select_from(files.join(blobs))
+            .select_from(files.join(blobs).outerjoin(v2.crypto_objects, self.crypto_join))
             .where(self.scoped)
         )
 
     @contextmanager
-    def transaction(self) -> Iterator[Connection]:
+    def locked(self) -> Iterator[Connection]:
         with self.engine.begin() as c:
-            if self.pg:
-                c.execute(
-                    sa.select(spaces.c.space).where(spaces.c.space == self.space).with_for_update()
-                ).scalar_one()
-            else:
+            if not self.pg:
                 c.exec_driver_sql("PRAGMA foreign_keys=ON")
                 c.exec_driver_sql("BEGIN IMMEDIATE")
+            if self.pg or self._cloud:
+                version = c.execute(
+                    sa.select(spaces.c.version)
+                    .where(spaces.c.space == self.space)
+                    .with_for_update()
+                ).scalar_one()
+                if version == 4 and not self.encrypted:
+                    raise KeyUnavailable("Reopen the namespace with its encryption policy")
+                if version == 3 and not self._cloud_recovery:
+                    raise Conflict("Reopen the namespace with cloud recovery enabled")
             yield c
+
+    @contextmanager
+    def transaction(self) -> Iterator[Connection]:
+        with self.locked() as c:
+            if self.recovery:
+                self.recovery.flush(c)
+            yield c
+            publish = self.recovery is not None and self.recovery.pending(c)
+        # Dirty identifiers commit with the mutation. The next writer can also
+        # complete publication if this process stops between the transactions.
+        if publish and self.recovery:
+            with self.locked() as c:
+                self.recovery.flush(c)
+
+    def changed(self, c: Connection, table: sa.Table, *names: str) -> None:
+        if table is files and names:
+            c.execute(
+                files.update()
+                .where(self.scoped, files.c.path.in_(names))
+                .values(
+                    generation=uuid4().hex,
+                )
+            )
+        if self.recovery:
+            self.recovery.mark(c, table, names)
+
+    def generation(self, c: Connection, path: str) -> str:
+        value = c.scalar(sa.select(files.c.generation).where(self.scoped, files.c.path == path))
+        return value or ""
+
+    def write_token(self, c: Connection, rec: Record) -> str:
+        revision = rec.revision()
+        generation = self.generation(c, rec.info.path)
+        if not generation:
+            return revision
+        return hashlib.sha256(f"{revision}:{generation}".encode()).hexdigest()
+
+    @property
+    def crypto_join(self) -> sa.ColumnElement[bool]:
+        return (v2.crypto_objects.c.space == blobs.c.space) & (
+            v2.crypto_objects.c.key == blobs.c.key
+        )
+
+    def envelope(self, c: Connection, key: str) -> WrappedKey | None:
+        raw = c.scalar(
+            sa.select(v2.crypto_objects.c.envelope).where(
+                v2.crypto_objects.c.space == self.space,
+                v2.crypto_objects.c.key == key,
+            )
+        )
+        return WrappedKey.parse(json.loads(raw)) if raw is not None else None
+
+    def remember_envelope(self, c: Connection, key: str, envelope: WrappedKey) -> None:
+        c.execute(
+            v2.crypto_objects.insert().values(
+                space=self.space,
+                key=key,
+                envelope=json.dumps(envelope.json(), sort_keys=True),
+            )
+        )
 
     def lookup(self, c: Connection, path: str) -> Record:
         row = c.execute(self.joined.where(files.c.path == logical(path))).mappings().one_or_none()
@@ -201,12 +314,18 @@ class Catalog:
         name = column.collate("C") if self.pg else column
         return sa.and_(name >= directory + "/", name < directory + "0")
 
-    def check_slot(self, c: Connection, path: str) -> None:
-        logical(path)
-        parts = path.split("/")
+    def _occupied(self, path: str) -> sa.sql.expression.Exists:
+        parts = logical(path).split("/")
         ancestors = ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
+        return sa.exists().where(self.scoped, files.c.path.in_(ancestors))
+
+    def check_ancestors(self, c: Connection, path: str) -> None:
+        if c.scalar(sa.select(self._occupied(path))):
+            raise Conflict("Path or parent is occupied")
+
+    def check_slot(self, c: Connection, path: str) -> None:
         # Independent EXISTS predicates let SQLite seek both keys instead of scanning a space.
-        ancestor = sa.exists().where(self.scoped, files.c.path.in_(ancestors))
+        ancestor = self._occupied(path)
         descendant = sa.exists().where(self.scoped, self.below(files.c.path, path))
         explicit = sa.exists().where(
             folders.c.space == self.space,
@@ -230,6 +349,11 @@ class Catalog:
         )
 
     def dequeue(self, c: Connection, key: str) -> None:
+        c.execute(
+            v2.multipart.delete().where(
+                v2.multipart.c.space == self.space, v2.multipart.c.key == key
+            )
+        )
         stmt = garbage.delete().where(garbage.c.space == self.space, garbage.c.key == key)
         if c.execute(stmt).rowcount != 1:
             raise Conflict("Upload expired, retry the operation")
@@ -265,6 +389,7 @@ class Catalog:
                 meta=meta,
             )
         )
+        self.changed(c, files, path)
         return self.lookup(c, path)
 
     def usage(self, c: Connection, delta: int) -> None:
@@ -304,6 +429,7 @@ class Catalog:
                 meta=metadata_json(f.metadata),
             )
         )
+        self.changed(c, history, ident)
         return ident
 
     def release(self, c: Connection, digest: str) -> None:
@@ -318,14 +444,18 @@ class Catalog:
                 self.usage(c, -row.size)
                 self.queue(c, row.key, 3600, row.remote)
 
-    def erase_lineage(self, c: Connection, lineage: str, digest: str) -> None:
+    def prune_versions(self, c: Connection, lineage: str, digest: str) -> None:
         old = c.execute(
             history.delete()
             .where(history.c.space == self.space, history.c.lineage == lineage)
-            .returning(history.c.digest)
-        ).scalars()
-        for d in {digest, *old}:
+            .returning(history.c.id, history.c.digest)
+        ).all()
+        self.changed(c, history, *(r.id for r in old))
+        for d in {digest, *(r.digest for r in old)}:
             self.release(c, d)
+
+    def erase_lineage(self, c: Connection, lineage: str, digest: str) -> None:
+        self.prune_versions(c, lineage, digest)
         c.execute(
             garbage.update()
             .where(
@@ -341,6 +471,7 @@ class Catalog:
 
     def unlink(self, c: Connection, rec: Record) -> None:
         c.execute(files.delete().where(self.scoped, files.c.path == rec.info.path))
+        self.changed(c, files, rec.info.path)
         self.erase_lineage(c, rec.lineage, rec.info.sha256)
 
     def page(

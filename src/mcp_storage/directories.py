@@ -56,6 +56,7 @@ class Directories:
         with self.db.transaction() as c:
             self.db.check_slot(c, path)
             c.execute(folders.insert().values(space=self.s._space, path=path))
+            self.db.changed(c, folders, path)
         return {"path": path}
 
     def _move(self, path: str, destination: str, copy: bool) -> dict[str, int]:
@@ -84,6 +85,11 @@ class Directories:
                     raise Invalid("A destination path would exceed storage limits")
             moved = sa.literal(destination) + sa.func.substr(files.c.path, len(path) + 1)
             subdir = sa.literal(destination) + sa.func.substr(folders.c.path, len(path) + 1)
+            if self.db.recovery:
+                for table, where, new_path in ((files, scope, moved), (folders, dirs, subdir)):
+                    if not copy:
+                        self.db.recovery.mark(c, table, sa.select(table.c.path).where(where))
+                    self.db.recovery.mark(c, table, sa.select(new_path).where(where))
             if copy:
                 uid = (
                     sa.func.replace(sa.cast(sa.func.gen_random_uuid(), sa.Text), "-", "")
@@ -136,11 +142,10 @@ class Directories:
                     break
                 for row in batch:
                     self.s.versions._trash(c, record(row))
-            count = c.execute(
-                folders.delete().where(
-                    self.scope, sa.or_(folders.c.path == path, self.db.below(folders.c.path, path))
-                )
-            ).rowcount
+            dirs = self.scope & ((folders.c.path == path) | self.db.below(folders.c.path, path))
+            if self.db.recovery:
+                self.db.recovery.mark(c, folders, sa.select(folders.c.path).where(dirs))
+            count = c.execute(folders.delete().where(dirs)).rowcount
             if not total and not count:
                 raise Missing("No such directory")
             return {"trashed": expected_files, "explicit_directories": count}
@@ -207,8 +212,10 @@ class Directories:
                         )
                     else:
                         c.execute(target.values(path=dest))
+                        self.db.changed(c, files, change.path, dest)
                 elif op == Operation.TRASH:
                     self.s.versions._trash(c, current)
                 else:
                     c.execute(target.values(archived=op == Operation.ARCHIVE))
+                    self.db.changed(c, files, change.path)
         return {"applied": len(changes)}

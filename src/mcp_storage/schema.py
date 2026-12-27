@@ -1,4 +1,4 @@
-"""Additional scoped relations for version 2. User paths never become object keys."""
+"""Additional scoped relations for version 2. Payload keys are independent of paths."""
 
 from typing import Any
 
@@ -24,6 +24,15 @@ blocks = table(
     sa.Column("offset", sa.BigInteger, nullable=False),
     sa.Column("length", sa.Integer, nullable=False),
     sa.Column("hash", sa.String(64), nullable=False),
+)
+crypto_objects = table(
+    "crypto_objects", ident("key"), sa.Column("envelope", sa.Text, nullable=False)
+)
+cloud_indexes = table(
+    "cloud_indexes",
+    ident("key"),
+    sa.Column("checksum", sa.String(64), nullable=False),
+    sa.Column("published", sa.Boolean, nullable=False),
 )
 folders = table("folders", sa.Column("path", sa.String(1024), primary_key=True))
 backup_leases = table(
@@ -77,3 +86,29 @@ parts = table(
     sa.Column("body", sa.LargeBinary, nullable=False),
 )
 sa.Index("mcs_expiring", transfers.c.space, transfers.c.state, transfers.c.expires)
+
+
+# Content fingerprints also serve as the durable publication queue. A deleted
+# name remains dirty until its removal has reached the provider.
+recovery_state = table("recovery_state", sa.Column("checksum", sa.String(64)))
+references = table(
+    "references",
+    sa.Column("kind", sa.String(8), primary_key=True),
+    sa.Column("name", sa.String(1024), primary_key=True),
+    sa.Column("fingerprint", sa.String(64)),
+    sa.Column("dirty", sa.Boolean, nullable=False),
+)
+sa.Index("mcs_pending_refs", references.c.space, references.c.dirty)
+
+# Commit acknowledgements bridge the SQL commit and the host queue checkpoint.
+job_commits = table("job_commits", ident(), sa.Column("revision", sa.String(64), nullable=False))
+
+multipart = table(
+    "multipart",
+    sa.Column("identity", sa.String(64), primary_key=True),
+    sa.Column("key", sa.String(32), unique=True, nullable=False),
+    sa.Column("upload_id", sa.Text),
+    sa.Column("unit", sa.BigInteger, nullable=False),
+    sa.Column("owner", sa.String(32), nullable=False),
+    sa.Column("expires", sa.BigInteger, nullable=False),
+)

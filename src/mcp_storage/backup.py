@@ -22,6 +22,7 @@ from sqlalchemy.engine import Connection
 from .backup_work import BackupOptions as BackupOptions
 from .backup_work import SnapshotFiles
 from .catalog import Record, blobs, files, record
+from .encryption import WrappedKey
 from .model import (
     Codec,
     Compression,
@@ -36,7 +37,7 @@ from .model import (
     page_size,
 )
 from .payload import Block
-from .schema import backup_leases, folders, history
+from .schema import backup_leases, crypto_objects, folders, history
 from .storage import Storage
 
 LOGGER = logging.getLogger(__name__)
@@ -252,7 +253,11 @@ def _write_inventory(storage: Storage, folder: Path, plan: Path, lease: _BackupL
                 )
                 manifest.write(json.dumps(asdict(item)) + "\n")
         total = 0
-        selected = sa.select(blobs).where(blobs.c.space == storage._space)
+        selected = (
+            sa.select(blobs, crypto_objects.c.envelope.label("encryption"))
+            .select_from(blobs.outerjoin(crypto_objects, storage._db.crypto_join))
+            .where(blobs.c.space == storage._space)
+        )
         for row in c.execute(selected.execution_options(yield_per=128)).mappings():
             total += row["size"]
             objects.write(json.dumps(dict(row)) + "\n")
@@ -313,6 +318,9 @@ def _snapshot(storage: Storage, options: BackupOptions, lease: _BackupLease) -> 
                         remote=item["remote"],
                     ),
                     item["key"],
+                    encryption=WrappedKey.parse(json.loads(item["encryption"]))
+                    if item["encryption"]
+                    else None,
                 )
                 target = payload / rec.info.sha256
                 cached.stage(
@@ -383,7 +391,7 @@ def _prepare(storage: Storage, folder: Path, pending: Path, version: int) -> Non
         Codec.ZSTD: Compression.FAST,
         Codec.XZ: Compression.ARCHIVE,
     }
-    remote = storage.cloud and not storage._hybrid
+    remote = storage._remote_writes
     for item in _entries(folder, version):
         ticket = pending / item.digest
         if ticket.exists():
@@ -400,6 +408,11 @@ def _prepare(storage: Storage, folder: Path, pending: Path, version: int) -> Non
                 existing = storage._db.find_blob(c, item.digest)
                 if existing is None:
                     storage._db.queue(c, key, 86400, remote)
+                envelope = (
+                    storage._db.envelope(c, existing.key)
+                    if existing is not None and storage._db.encrypted
+                    else None
+                )
             if existing is not None:
                 current = Record(
                     FileInfo(
@@ -412,6 +425,7 @@ def _prepare(storage: Storage, folder: Path, pending: Path, version: int) -> Non
                         remote=existing["remote"],
                     ),
                     existing["key"],
+                    encryption=envelope,
                 )
                 for _ in storage._provider(current).stream(current):
                     pass
@@ -420,7 +434,7 @@ def _prepare(storage: Storage, folder: Path, pending: Path, version: int) -> Non
             rec, index = storage._upload(
                 item.path, src, item.digest, target.stat().st_size, modes[item.codec], remote, key
             )
-            ticket.write_text(json.dumps([key, asdict(rec.info), [asdict(b) for b in index]]))
+            ticket.write_text(json.dumps([rec.key, asdict(rec.info), [asdict(b) for b in index]]))
 
 
 def _publish(storage: Storage, folder: Path, pending: Path, version: int) -> int:
@@ -456,6 +470,7 @@ def _publish(storage: Storage, folder: Path, pending: Path, version: int) -> int
                             raise Conflict("Restore requires an empty or matching destination")
                         db.check_slot(c, path)
                         c.execute(folders.insert().values(space=space, path=path))
+                        db.changed(c, folders, path)
         for item in _entries(folder, version):
             if item.id is not None:
                 retained += 1
@@ -481,6 +496,7 @@ def _publish(storage: Storage, folder: Path, pending: Path, version: int) -> int
                     if retry:
                         raise Conflict("Snapshot history conflict")
                     c.execute(history.insert().values(**values))
+                    db.changed(c, history, item.id)
                 elif dict(old) != values:
                     raise Conflict("Snapshot history conflict")
                 continue

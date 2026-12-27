@@ -6,11 +6,15 @@ import { z } from "zod";
 
 export interface Connection {
   actions: ReadonlySet<string>;
+  downloadChunkBytes?: number;
   call(action: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
   openLink(url: string): Promise<void>;
 }
 
-const catalogTools = { prefix: z.string(), actions: z.array(z.string()) };
+const catalogTools = {
+  prefix: z.string(), actions: z.array(z.string()),
+  download_chunk_bytes: z.number().int().min(256 * 1024).max(8 * 1024 * 1024).optional(),
+};
 const sourceFields = {
   id: z.string(), label: z.string(), root_label: z.string(), available: z.boolean(),
 };
@@ -45,6 +49,7 @@ export interface FileManagerConnection {
 export function catalogConnection(connection: Connection, source: z.infer<typeof catalogSource>): Connection {
   return {
     actions: new Set(source.actions),
+    downloadChunkBytes: source.download_chunk_bytes,
     call: (action, args, signal) => connection.call(source.prefix + action, args, signal),
     openLink: connection.openLink,
   };

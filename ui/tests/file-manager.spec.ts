@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Request } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 
 test("navigate, create, preview, download, trash and recover files", async ({ page }) => {
@@ -61,9 +61,90 @@ test("search the catalog and upload a file in multiple verified parts", async ({
   await details.getByRole("button", { name: "Versions", exact: true }).click();
   await details.getByRole("button", { name: "Restore", exact: true }).click();
   await details.getByRole("button", { name: "Confirm", exact: true }).click();
-  await browser.getByText("Notes.txt", { exact: true }).click();
+  await expect(details.getByRole("group", { name: "Restore file" })).toHaveCount(0);
+  await expect(details.getByRole("heading", { name: "Notes.txt" })).toBeVisible();
   await details.getByRole("button", { name: "Preview", exact: true }).click();
   await expect(details.getByText("A first draft", { exact: true })).toBeVisible();
+
+  const calls = (request: Request, tool: string) => request.method() === "POST"
+    && request.url().endsWith("/mcp") && request.postDataJSON()?.params?.name === tool;
+  let releaseResponse = () => {};
+  const responseGate = new Promise<void>(resolve => { releaseResponse = resolve; });
+  await page.route("**/mcp", async route => {
+    if (calls(route.request(), "storage_restore_version")) await responseGate;
+    await route.continue();
+  });
+  try {
+    const versions = details.getByRole("region", { name: "Version history" })
+      .getByRole("button", { name: "Restore", exact: true });
+    await expect(versions).toHaveCount(2);
+    await versions.first().click();
+    const requested = page.waitForRequest(request => calls(request, "storage_restore_version"));
+    await details.getByRole("button", { name: "Confirm", exact: true }).click();
+    await requested;
+    await expect(details.getByRole("button", { name: "Hide preview", exact: true })).toBeDisabled();
+
+    await browser.getByText("multi-part.dat", { exact: true }).click();
+    await expect(details.getByRole("heading", { name: "multi-part.dat" })).toBeVisible();
+    const refreshed = page.waitForResponse(response => calls(response.request(), "storage_list_files"));
+    releaseResponse();
+    await (await refreshed).finished();
+    await expect(details.getByRole("heading", { name: "multi-part.dat" })).toBeVisible();
+
+    await browser.getByText("Notes.txt", { exact: true }).click();
+    await details.getByRole("button", { name: "Preview", exact: true }).click();
+    await expect(details.getByText("A reviewed draft", { exact: true })).toBeVisible();
+  } finally {
+    releaseResponse();
+  }
+});
+
+test("uploads and downloads out-of-order parts with verified results", async ({ page }) => {
+  const name = "parallel.dat";
+  const data = Buffer.alloc(850_001);
+  for (let i = 0; i < data.length; i++) data[i] = i % 251;
+  await page.addInitScript(() => Object.defineProperty(navigator, "hardwareConcurrency", { value: 4 }));
+  let nextUpload!: () => void;
+  let nextDownload!: () => void;
+  const firstUpload = new Promise<void>(resolve => { nextUpload = resolve; });
+  const firstDownload = new Promise<void>(resolve => { nextDownload = resolve; });
+  await page.route("**/mcp", async route => {
+    const req = route.request();
+    if (req.method() !== "POST") return route.continue();
+    const body = req.postDataJSON();
+    const args = body.params?.arguments;
+    if (body.params?.name === "storage_upload_part") {
+      if (args.position === 0) await firstUpload;
+      if (args.position === 1) {
+        const second = await route.fetch();
+        await route.fulfill({ response: second });
+        nextUpload();
+        return;
+      }
+    }
+    if (body.params?.name === "storage_download_file" && args.path === name) {
+      if (args.offset === 0) await firstDownload;
+      if (args.offset === 256 * 1024) {
+        const second = await route.fetch();
+        await route.fulfill({ response: second });
+        nextDownload();
+        return;
+      }
+    }
+    await route.continue();
+  });
+
+  await page.goto("/storage");
+  const browser = page.getByRole("grid", { name: "Files and folders" });
+  await page.locator('input[type="file"]').setInputFiles({
+    name, mimeType: "application/octet-stream", buffer: data,
+  });
+  await expect(page.getByText("Upload complete")).toBeVisible();
+  await browser.getByText(name, { exact: true }).click();
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Download", exact: true }).click();
+  const { readFile } = await import("node:fs/promises");
+  expect(await readFile(await (await download).path())).toEqual(data);
 });
 
 test("follows the server cursor and resumes an interrupted upload", async ({ page, request }) => {

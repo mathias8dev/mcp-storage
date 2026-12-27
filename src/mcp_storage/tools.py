@@ -7,12 +7,13 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from functools import partial, wraps
 from importlib.util import find_spec
-from typing import Any
+from typing import Annotated, Any
 
 import anyio
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
+from pydantic import Field
 
 from .backup import Snapshots, list_snapshots, restore_snapshot, snapshot
 from .model import (
@@ -23,9 +24,8 @@ from .model import (
     StorageError,
 )
 from .model import StorageFeature as Feature
+from .payload import INLINE_LIMIT
 from .storage import Storage
-
-INLINE_LIMIT = 256 * 1024
 
 
 @dataclass(frozen=True)
@@ -35,14 +35,14 @@ class Download:
     next_offset: int | None
 
 
-def _decode(data_base64: str) -> bytes:
-    if len(data_base64) > 4 * ((INLINE_LIMIT + 2) // 3):
+def _decode(data_base64: str, limit: int = INLINE_LIMIT) -> bytes:
+    if len(data_base64) > 4 * ((limit + 2) // 3):
         raise Invalid("Part exceeds the inline limit")
     try:
         data = base64.b64decode(data_base64, validate=True)
     except (binascii.Error, ValueError):
         raise Invalid("Invalid base64") from None
-    if len(data) > INLINE_LIMIT:
+    if len(data) > limit:
         raise Invalid("Part exceeds the inline limit")
     return data
 
@@ -59,6 +59,7 @@ def register_storage_tools(
     if not re.fullmatch(r"[a-zA-Z0-9_-]{0,40}", prefix):
         raise Invalid("Invalid tool prefix")
     enabled = None if features is None else frozenset(Feature(f) for f in features)
+    inline = storage._inline_transfer_bytes
 
     def add(
         group: Feature,
@@ -119,11 +120,14 @@ def register_storage_tools(
         return storage.append(path, _decode(data_base64), expected_sha256)
 
     def download_file(
-        path: str, offset: int = 0, length: int = 65536, expected_sha256: str | None = None
+        path: str,
+        offset: int = 0,
+        length: Annotated[int, Field(ge=1, le=inline)] = 65536,
+        expected_sha256: str | None = None,
     ) -> Download:
-        """Read up to 256 KiB. Continue with next_offset and the first response's file.sha256."""
-        if not 1 <= length <= INLINE_LIMIT:
-            raise Invalid("Chunk must contain 1–262144 bytes")
+        """Read a bounded chunk. Continue with next_offset and the first response's file.sha256."""
+        if not 1 <= length <= inline:
+            raise Invalid(f"Chunk must contain 1–{inline} bytes")
         if offset and not expected_sha256:
             raise Invalid("Pass expected_sha256 for subsequent chunks")
         info, data = storage.read_chunk(
@@ -149,7 +153,7 @@ def register_storage_tools(
 
     def upload_part(upload_id: str, position: int, data_base64: str) -> dict[str, int]:
         """Submit one base64-encoded upload part at its zero-based position."""
-        return storage.transfers.put(upload_id, position, _decode(data_base64))
+        return storage.transfers.put(upload_id, position, _decode(data_base64, inline))
 
     def empty_trash(limit: int = 100) -> dict[str, int]:
         """Permanently purge up to limit trashed files including their history."""
@@ -210,11 +214,11 @@ def register_storage_tools(
     add(group, "transfer_status", tx.status, w, read=True)
     if storage._import_hosts:
         add(group, "import_url", tx.import_url, w, external=True)
-    if storage.cloud and find_spec("botocore"):
+    if storage.cloud and not storage._db.encrypted and find_spec("botocore"):
         add(group, "sign_upload_part", tx.sign_part, w, share, external=True)
 
     life = storage.lifecycle
-    if storage.cloud:
+    if storage.cloud and not storage._db.encrypted:
         add(Feature.SHARING, "share_file", life.share, r, share, external=True, core=True)
         add(
             Feature.SHARING,
@@ -226,6 +230,7 @@ def register_storage_tools(
             core=True,
         )
         add(Feature.SHARING, "export_file", life.export, r, share, external=True)
+    if storage.cloud:
         add(Feature.LIFECYCLE, "offload_file", life.offload, r, w, destructive=True)
         add(Feature.LIFECYCLE, "hydrate_file", life.hydrate, r, w)
         add(Feature.LIFECYCLE, "evict_file", life.evict, r, w, destructive=True)
@@ -243,6 +248,7 @@ def register_storage_tools(
     group = Feature.ADMIN
     admin = storage.admin
     add(group, "stats", admin.stats, r, m, read=True)
+    add(group, "transfer_diagnostics", admin.transfer_diagnostics, m, read=True)
     add(group, "get_quota", admin.quota, m, read=True)
     add(group, "analyze_usage", admin.analyze, r, m, read=True)
     add(group, "find_duplicates", admin.duplicates, r, m, read=True)

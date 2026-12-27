@@ -1,4 +1,4 @@
-"""Stable value types. Logical names never become host paths or provider keys."""
+"""Stable value types. Logical names never become host paths or payload keys."""
 
 import json
 import os
@@ -54,6 +54,13 @@ class Permission(StrEnum):
     DELETE = "delete"
     SHARE = "share"
     MANAGE = "manage"
+
+
+class UploadPolicy(StrEnum):
+    CREATE_ONLY = "create_only"
+    SKIP_UNCHANGED = "skip_unchanged"
+    VERSIONED = "versioned"
+    LATEST_ONLY = "latest_only"
 
 
 class Compression(StrEnum):

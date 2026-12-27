@@ -7,7 +7,7 @@ import { catalogConnection, type FileManagerConnection, type Source } from "./co
 import { Confirm, Details, Revisions, downloadFile, errorMessage } from "./details";
 import { canDownload, createFileAdapter, downloadSourceFile, SourceFileDetails } from "./file-source";
 import { match, shortcutLabel, ShortcutHelp, type ShortcutId } from "./shortcuts";
-import { createStorageClient, storedFile, type StorageClient } from "./storage";
+import { createStorageClient, storedFile, type Revision, type StorageClient, type StoredFile } from "./storage";
 
 type UploadProgress = { id: string; done: number; total: number };
 
@@ -171,6 +171,8 @@ function Browser({ source, client, manager, openFolder, error, setError }: {
   const [query, setQuery] = useState("");
   const [opened, setOpened] = useState<FileItem>();
   const [historyPath, setHistoryPath] = useState<string>();
+  const [restoring, setRestoring] = useState<ReadonlySet<string>>(() => new Set());
+  const [searchRevision, refreshSearch] = useState(0);
   const [help, setHelp] = useState(false);
   const [newFolder, setNewFolder] = useState(false);
   const [confirmation, setConfirmation] = useState<FileItem[]>();
@@ -186,6 +188,7 @@ function Browser({ source, client, manager, openFolder, error, setError }: {
   const detail = query.trim()
     ? opened
     : selected.length === 1 && selected[0].kind === "file" ? selected[0] : undefined;
+  const catalogFile = client && detail?.kind === "file" ? storedFile(detail) : undefined;
 
   const clipboard = useFinder(state => state.clipboard);
   const browsing = view === "files" && !query.trim();
@@ -197,6 +200,26 @@ function Browser({ source, client, manager, openFolder, error, setError }: {
   function refresh() {
     const current = store.getState();
     if (current.currentLocationId === source.id) current.invalidate([current.currentPath]);
+  }
+
+  async function restoreVersion(storage: StorageClient, file: StoredFile, entry: Revision) {
+    setRestoring(paths => new Set(paths).add(file.path));
+    try {
+      const restored = await storage.restore(entry, file);
+      setOpened(item => item?.path === restored.path ? restored : item);
+      refreshSearch(revision => revision + 1);
+      const current = store.getState();
+      if (current.currentLocationId !== source.id) return;
+      const folder = dirname(restored.path);
+      if (folder === current.currentPath) await current.refresh();
+      else current.invalidate([folder]);
+    } finally {
+      setRestoring(paths => {
+        const updated = new Set(paths);
+        updated.delete(file.path);
+        return updated;
+      });
+    }
   }
 
   function show(next: "files" | "trash") {
@@ -394,7 +417,10 @@ function Browser({ source, client, manager, openFolder, error, setError }: {
       <main className="main">
         {client && view === "trash" ? <>
           <div className="main-title"><h2>Trash</h2></div>
-          <Revisions client={client} onRestore={refresh} />
+          <Revisions client={client} restoreFile={async entry => {
+            await client.restore(entry);
+            refresh();
+          }} />
         </> : <>
           <div className="main-title">
             <Finder.Breadcrumbs aria-label="Current folder">{crumb =>
@@ -435,7 +461,7 @@ function Browser({ source, client, manager, openFolder, error, setError }: {
           {confirmation && <Confirm label="Move selection to trash" pending={busy} cancel={() => setConfirmation(undefined)} confirm={trash}>
             {confirmation.length} selected {confirmation.length === 1 ? "item" : "items"}. Files inside selected folders will also be moved to trash.
           </Confirm>}
-          {client && query.trim() ? <Search key={path + "\0" + query.trim()} client={client} dir={path} query={query.trim()} open={setOpened} /> :
+          {client && query.trim() ? <Search key={path + "\0" + query.trim() + "\0" + searchRevision} client={client} dir={path} query={query.trim()} open={setOpened} /> :
             <div className="listing" data-path="" onDragOver={e => {
               if (drop.current && e.dataTransfer.types.includes("Files")) e.preventDefault();
             }} onDrop={e => {
@@ -473,10 +499,10 @@ function Browser({ source, client, manager, openFolder, error, setError }: {
             </div>}
         </>}
       </main>
-      {view === "files" && client && detail?.kind === "file" && <Details key={detail.path + ":" + storedFile(detail).sha256}
-        file={storedFile(detail)} name={detail.name} client={client} close={closeDetails}
+      {view === "files" && client && detail && catalogFile && <Details key={detail.path + ":" + catalogFile.sha256}
+        file={catalogFile} name={detail.name} client={client} close={closeDetails}
         history={detail.path === historyPath} setHistory={open => setHistoryPath(open ? detail.path : undefined)}
-        refresh={() => { closeDetails(); refresh(); }} />}
+        restoreFile={entry => restoreVersion(client, catalogFile, entry)} restoring={restoring.has(catalogFile.path)} />}
       {source.kind === "files" && detail?.kind === "file" && <SourceFileDetails
         key={detail.path} source={source} item={detail} client={manager.connection} close={closeDetails}
         copies={manager.copies.filter(route => route.source === source.id).map(route => ({

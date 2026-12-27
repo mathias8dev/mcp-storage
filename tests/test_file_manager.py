@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import hashlib
 
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.memory import create_connected_server_and_client_session
@@ -78,5 +80,44 @@ def test_packaged_manager_uses_registered_tools_only(factory):
             assert cloud["available"] and "download_file" in cloud["actions"]
             assert not archive["available"] and archive["actions"] == []
             assert result.structuredContent["copies"] == []
+
+    asyncio.run(verify())
+
+
+def test_file_manager_negotiates_the_hosts_inline_transfer_budget(factory):
+    limit = 1024**2
+    app = FastMCP("Host")
+    store = factory(inline_transfer_bytes=limit)
+    register_storage_tools(app, store, features=StorageFeature)
+    register_file_manager(app, sources=[CatalogSource("catalog", "Files")])
+    data = b"abc" * 250_000
+    digest = hashlib.sha256(data).hexdigest()
+
+    async def verify():
+        async with create_connected_server_and_client_session(app) as session:
+
+            async def tool(name, **args):
+                result = await session.call_tool("storage_" + name, args)
+                assert not result.isError, result.content
+                return result.structuredContent
+
+            manifest = await tool("open_file_manager")
+            assert manifest["sources"][0]["download_chunk_bytes"] == limit
+            upload = await tool("prepare_upload", path="test", sha256=digest, size=len(data))
+            assert upload["part_size"] == limit
+            await tool(
+                "upload_part",
+                upload_id=upload["id"],
+                position=0,
+                data_base64=base64.b64encode(data).decode(),
+            )
+            assert (await tool("complete_upload", upload_id=upload["id"]))["sha256"] == digest
+            result = await tool("download_file", path="test", length=limit)
+            assert result["next_offset"] is None
+            assert base64.b64decode(result["data_base64"]) == data
+            too_large = await session.call_tool(
+                "storage_download_file", {"path": "test", "length": limit + 1}
+            )
+            assert too_large.isError
 
     asyncio.run(verify())

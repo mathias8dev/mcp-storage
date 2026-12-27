@@ -1,24 +1,28 @@
 """Application operations shared by Python callers and the optional MCP adapter."""
 
-import io
-import os
 import tempfile
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import ExitStack, nullcontext
+from dataclasses import replace
 from pathlib import Path
 from typing import IO
 from uuid import uuid4
 
 import sqlalchemy as sa
 
+from .adaptive import TransferEnvironment, TransferPool, control, environment
 from .cache import Cache
 from .catalog import Catalog, Record, blobs, files, garbage
+from .encryption import FRAME_OVERHEAD, EncryptionPolicy, context, new_key, require_unprotected
 from .model import (
     S3,
+    Codec,
     Compression,
     Conflict,
     FileInfo,
     Forbidden,
+    IntegrityError,
     Invalid,
     Page,
     Permission,
@@ -27,8 +31,20 @@ from .model import (
     metadata_json,
     namespace_name,
 )
-from .payload import MAX_RANGE, Block, Objects, Reader, encode, stage, store_index
-from .schema import blocks, shares
+from .payload import (
+    BLOCK,
+    INLINE_LIMIT,
+    MAX_RANGE,
+    Block,
+    Objects,
+    Reader,
+    encode,
+    encrypted_index,
+    store_index,
+)
+from .schema import blocks, crypto_objects, job_commits, shares
+from .staging import Prepared, Reserved, prepare, write
+from .working import working_copy
 
 
 class Storage:
@@ -44,12 +60,27 @@ class Storage:
         cache_bytes: int = 0,
         quota_bytes: int | None = None,
         hybrid: bool = False,
+        cloud_recovery: bool = False,
+        transfer_environment: Callable[[], TransferEnvironment] = environment,
+        shared_job_group: str | None = None,
         import_hosts: Iterable[str] = (),
         retention_days: int | None = None,
+        upload_idle_seconds: int = 86400,
+        inline_transfer_bytes: int = INLINE_LIMIT,
+        encryption: EncryptionPolicy | None = None,
         permissions: Iterable[Permission] = tuple(Permission),
     ):
         if cache_bytes < 0:
             raise Invalid("Cache quota must be non-negative")
+        if type(upload_idle_seconds) is not int or upload_idle_seconds <= 0:
+            raise Invalid("Upload inactivity period must be positive")
+        if (
+            type(inline_transfer_bytes) is not int
+            or not INLINE_LIMIT <= inline_transfer_bytes <= MAX_RANGE
+        ):
+            raise Invalid("Inline transfer budget must be between 256 KiB and 8 MiB")
+        self._upload_idle_seconds = upload_idle_seconds
+        self._inline_transfer_bytes = inline_transfer_bytes
         self._permissions = frozenset(Permission(p) for p in permissions)
         self._space = namespace_name(namespace)
         self._root = Path(root).resolve()
@@ -58,43 +89,84 @@ class Storage:
             retention_days is not None and retention_days < 1
         ):
             raise Invalid("Invalid quota or retention")
+        if shared_job_group is not None:
+            namespace_name(shared_job_group)
+            if not database_url:
+                raise Invalid("Shared jobs require a PostgreSQL catalog")
         if hybrid and s3 is None:
             raise Invalid("Hybrid storage requires a cloud destination")
+        if encryption is not None:
+            if s3 is None:
+                raise Invalid("The encryption policy requires cloud storage")
+            cloud_recovery = True
+        if cloud_recovery and s3 is None:
+            raise Invalid("Cloud recovery requires an S3 destination")
         self._hybrid = hybrid
+        self._remote_writes = s3 is not None and (cloud_recovery or not hybrid)
         self._s3 = s3
         self._import_hosts = frozenset(host.lower() for host in import_hosts)
         self._retention = retention_days
-        self._local = Objects(self._root, self._space, None)
-        self._objects = Objects(self._root, self._space, s3) if s3 else self._local
+        self._pool = TransferPool(transfer_environment)
+        self._local = Objects(self._root, self._space, None, self._pool)
+        self._objects = Objects(self._root, self._space, s3, self._pool) if s3 else self._local
+        self._objects.encryption = encryption
         identity = self._objects.identity
+        local_origin = None
         if hybrid:
-            identity = self._local.identity + "+" + identity
+            hybrid_identity = self._local.identity + "+" + identity
+            if cloud_recovery:
+                local_origin = hybrid_identity
+            else:
+                local_origin = self._local.identity
+                identity = hybrid_identity
         self._db = Catalog(
             self._root,
             self._space,
             identity,
             database_url,
-            local_origin=self._local.identity if hybrid else None,
+            local_origin=local_origin,
             quota=quota_bytes,
+            cloud_recovery=cloud_recovery,
+            encrypted=encryption is not None,
+            on_create=(
+                (lambda: require_unprotected(self._objects.op))
+                if s3 is not None and encryption is None
+                else None
+            ),
         )
+        if cloud_recovery and s3 is not None:
+            from .recovery import Recovery
+
+            try:
+                Recovery(self._db, self._objects, s3._object_root(self._space), self._root).open(
+                    manage=self.allows(Permission.MANAGE, Permission.READ, Permission.WRITE)
+                )
+            except Exception:
+                self.close()
+                raise
         self._cache = Cache(self._root, self._space, cache_bytes) if s3 and cache_bytes else None
         self._replicas = self._root / "replicas" / self._space
         from .admin import Administration
         from .directories import Directories
+        from .jobs import TransferJobs
         from .lifecycle import Lifecycle
         from .transfers import Transfers
         from .versions import Versions
+        from .watch import Backups
 
         self.lifecycle = Lifecycle(self)
         self.versions = Versions(self)
         self.directories = Directories(self)
         self.admin = Administration(self)
         self.transfers = Transfers(self)
+        self.jobs = TransferJobs(self, shared_job_group)
+        self.backups = Backups(self)
 
     def _provider(self, rec: Record) -> Objects:
         return self._objects if rec.info.remote else self._local
 
     def close(self) -> None:
+        self._pool.close()
         self._db.engine.dispose()
 
     @property
@@ -112,6 +184,26 @@ class Storage:
         self._require(Permission.READ)
         with self._db.engine.connect() as c:
             return self._db.lookup(c, path)
+
+    def _verify_record(
+        self, rec: Record, *, reconcile: bool = False, generation: str | None = None
+    ) -> None:
+        # Never hold a SQL writer lock while streaming a large original.
+        self._provider(rec).verify(rec)
+        # Another writer may have committed between payload verification and
+        # publication. Only an authorized worker can help drain its outbox.
+        if reconcile:
+            self._require(Permission.MANAGE, Permission.READ, Permission.WRITE)
+        with self._db.transaction() if reconcile else self._db.locked() as c:
+            self._confirm(c, rec)
+            if generation is not None and self._db.generation(c, rec.info.path) != generation:
+                raise Conflict("Destination changed during verification")
+
+    def _confirm(self, c: sa.Connection, rec: Record) -> None:
+        if self._db.lookup(c, rec.info.path) != rec:
+            raise Conflict("File changed during verification")
+        if self._db.recovery:
+            self._db.recovery.confirm(c, rec)
 
     def stat(self, path: str) -> FileInfo:
         return self._record(path).info
@@ -138,6 +230,7 @@ class Storage:
                 .where(self._db.scoped, files.c.path == path)
                 .values(meta=metadata_json(metadata))
             )
+            self._db.changed(c, files, path)
             return self._db.lookup(c, path).info
 
     def append(self, path: str, data: bytes, expected_sha256: str) -> FileInfo:
@@ -148,8 +241,8 @@ class Storage:
             raise Conflict("File changed before append")
         with tempfile.TemporaryFile(dir=self._root) as source:
             for chunk in self._stream(rec):
-                source.write(chunk)
-            source.write(data)
+                write(source, chunk, self._root)
+            write(source, data, self._root)
             source.seek(0)
             return self.save(path, source, replace_sha256=expected_sha256)
 
@@ -197,39 +290,108 @@ class Storage:
     def _save(
         self,
         path: str,
-        source: bytes | Reader,
+        source: bytes | Reader | Reserved | Prepared,
         compression: Compression,
         replace_sha256: str | None,
         transfer_id: str | None,
+        *,
+        job_id: str | None = None,
+        baseline: Record | None = None,
+        generation: str | None = None,
+        work: Path | None = None,
     ) -> FileInfo:
         self._require(Permission.WRITE)
         if replace_sha256 is not None:
             self._require(Permission.DELETE, Permission.READ)
         logical(path)
         policy = Compression(compression)
-        remote = self.cloud and not self._hybrid
-        with tempfile.TemporaryFile(dir=self._root) as raw:
-            digest, size = stage(io.BytesIO(source) if isinstance(source, bytes) else source, raw)
+        remote = self._remote_writes
+        with (
+            nullcontext(source)
+            if isinstance(source, (Reserved, Prepared))
+            else prepare(source, self._root, self._pool) as prepared
+        ):
+            digest, size = prepared.digest, prepared.size
+            ctx = control.get()
+            ctx.check()
+            if ctx.prepared:
+                ctx.prepared(digest)
             key = uuid4().hex
             with self._db.transaction() as c:
                 self._destination(c, path, replace_sha256)
-                if self._db.find_blob(c, digest) is not None:
-                    if transfer_id:
-                        self.transfers._commit(c, transfer_id, path, digest, size)
-                    return self._link(c, path, digest, replace_sha256)
-                if transfer_id is None:
-                    available = self.admin._quota(c).available_bytes
-                    if available is not None and size > available:
-                        raise QuotaExceeded("File exceeds available quota")
-                self._db.queue(c, key, 86400, remote)
-            # Transfer outside the writer lock. A lost race leaves only a reclaimable object.
-            rec, index = self._upload(path, raw, digest, size, policy, remote, key)
+                if (baseline and self._db.lookup(c, path) != baseline) or (
+                    generation is not None and self._db.generation(c, path) != generation
+                ):
+                    raise Conflict("Queued destination changed")
+                existing = self._db.find_blob(c, digest)
+                if existing is None:
+                    if transfer_id is None:
+                        available = self.admin._quota(c).available_bytes
+                        if available is not None and size > available:
+                            raise QuotaExceeded("File exceeds available quota")
+                    self._db.queue(c, key, 86400, remote)
+                envelope = (
+                    self._db.envelope(c, existing.key)
+                    if existing is not None and self._db.encrypted
+                    else None
+                )
+            # Never keep the writer lock while reading parts or verifying remote content.
+            if existing is not None:
+                prepared.verify()
+                if self._db.recovery:
+                    info = FileInfo(
+                        path,
+                        digest,
+                        size,
+                        existing.stored_size,
+                        Codec(existing.codec),
+                        False,
+                        remote=True,
+                    )
+                    self._objects.verify(Record(info, existing.key, encryption=envelope))
+                self._pool.reused(size)
+            elif isinstance(prepared, Reserved):
+                rec = Record(
+                    FileInfo(path, digest, size, size, Codec.RAW, False, remote=remote), key
+                )
+                if self._db.encrypted:
+                    stored = size + ((size + BLOCK - 1) // BLOCK) * FRAME_OVERHEAD
+                    rec = self._protect_record(
+                        replace(rec, info=replace(rec.info, stored_size=stored))
+                    )
+                index = self._provider(rec).assemble(rec, prepared.stream)
+            else:
+                rec, index = self._upload(
+                    path, prepared.file, digest, size, policy, remote, key, work=work
+                )
+                prepared.verify()
             with self._db.transaction() as c:
+                ctx.check()
                 self._destination(c, path, replace_sha256)
+                if (baseline and self._db.lookup(c, path) != baseline) or (
+                    generation is not None and self._db.generation(c, path) != generation
+                ):
+                    raise Conflict("Queued destination changed")
+                if isinstance(prepared, Prepared):
+                    prepared.verify()
                 if transfer_id:
                     self.transfers._commit(c, transfer_id, path, digest, size)
-                self._publish_blob(c, rec, index)
-                return self._link(c, path, digest, replace_sha256)
+                if existing is None:
+                    self._publish_blob(c, rec, index)
+                else:
+                    current = self._db.find_blob(c, digest)
+                    if current is None or current.key != existing.key:
+                        raise Conflict("Shared object changed during verification")
+                result = self._link(c, path, digest, replace_sha256)
+                if job_id:
+                    c.execute(
+                        job_commits.insert().values(
+                            space=self._space,
+                            id=job_id,
+                            revision=self._db.write_token(c, self._db.lookup(c, path)),
+                        )
+                    )
+                return result
 
     def _upload(
         self,
@@ -240,19 +402,66 @@ class Storage:
         policy: Compression,
         remote: bool,
         key: str,
+        *,
+        work: Path | None = None,
     ) -> tuple[Record, list[Block]]:
-        with encode(raw, size, policy, self._root) as (encoded, codec, length, index):
+        with ExitStack() as stack:
+            with self._pool.preparing():
+                encoded, codec, length, index = stack.enter_context(
+                    encode(raw, size, policy, self._root)
+                    if work is None
+                    else working_copy(raw, size, policy, self._root, work, digest)
+                )
             rec = Record(FileInfo(path, digest, size, length, codec, False, remote=remote), key)
+            return self._send_object(rec, encoded, index)
+
+    def _protect_record(self, rec: Record) -> Record:
+        policy = self._objects.encryption
+        if policy is None:
+            return rec
+        with self._db.locked() as c:
+            key = self._db.envelope(c, rec.key)
+            if key is None:
+                key, _ = new_key(policy, context("payload envelope", self._space, rec.key))
+                self._db.remember_envelope(c, rec.key, key)
+        return replace(rec, encryption=key)
+
+    def _send_object(
+        self, rec: Record, encoded: IO[bytes], index: list[Block]
+    ) -> tuple[Record, list[Block]]:
+        protected = self._db.encrypted and rec.info.remote
+        stored_index = index
+        if protected:
+            rec = replace(
+                rec,
+                info=replace(
+                    rec.info, stored_size=rec.info.stored_size + len(index) * FRAME_OVERHEAD
+                ),
+            )
+            stored_index = encrypted_index(index)
+        if rec.info.remote and self._s3 and rec.info.stored_size:
+            from .multipart import Multipart
+
+            session = Multipart(self, rec, index)
+            if session.needed():
+                return session.run(encoded, self._s3), stored_index
+        if protected:
+            rec = self._protect_record(rec)
+            with self._objects.encrypted_reader(rec, encoded, index) as reader:
+                self._objects.upload(rec, reader)
+        else:
             self._provider(rec).upload(rec, encoded)
-        return rec, index
+        return rec, stored_index
 
     def _publish_blob(self, c: sa.Connection, rec: Record, index: list[Block]) -> None:
         f = rec.info
+        if self._db.encrypted and not (f.remote and self._db.envelope(c, rec.key)):
+            raise IntegrityError("Cannot publish an unprotected payload in an encrypted namespace")
         if self._db.find_blob(c, f.sha256) is not None:
             return
         self._db.dequeue(c, rec.key)
         self._db.usage(c, f.size)
-        store_index(c, self._space, rec.key, index)
+        self._store_index(c, rec, index)
         c.execute(
             blobs.insert().values(
                 space=self._space,
@@ -264,6 +473,11 @@ class Storage:
                 remote=f.remote,
             )
         )
+
+    def _store_index(self, c: sa.Connection, rec: Record, index: list[Block]) -> None:
+        store_index(c, self._space, rec.key, index)
+        if rec.info.remote and self._db.recovery is not None:
+            self._db.recovery.register_index(c, rec.key, index)
 
     def _destination(self, c: sa.Connection, path: str, previous: str | None) -> None:
         if previous is None:
@@ -279,6 +493,7 @@ class Storage:
             if previous == digest:
                 return current.info
             self._db.retain(c, current, False)
+            self._db.changed(c, files, path)
             c.execute(
                 files.update().where(self._db.scoped, files.c.path == path).values(digest=digest)
             )
@@ -322,6 +537,8 @@ class Storage:
             with self.lifecycle.verified_replica(rec) as replica:
                 replica.seek(offset)
                 return rec.info, replica.read(length)
+        if self._db.recovery and rec.info.remote:
+            self._db.recovery.ensure_index(rec)
         return rec.info, self._provider(rec).part(
             rec, offset, min(length, rec.info.size - offset), self._db.engine, self._space
         )
@@ -329,12 +546,9 @@ class Storage:
     def download(self, path: str, destination: Path) -> FileInfo:
         """Atomically publish a verified download at a host-selected, unused path."""
         rec = self._record(path)
-        with tempfile.NamedTemporaryFile(dir=destination.parent) as temp:
-            for chunk in self._stream(rec):
-                temp.write(chunk)
-            temp.flush()
-            os.fsync(temp.fileno())
-            os.link(temp.name, destination)
+        from .download import download
+
+        download(self, rec, destination)
         return rec.info
 
     def signed_url(self, path: str, seconds: int = 300) -> str:
@@ -359,6 +573,7 @@ class Storage:
             c.execute(
                 files.update().where(self._db.scoped, files.c.path == path).values(path=destination)
             )
+            self._db.changed(c, files, path, destination)
             return self._db.lookup(c, destination).info
 
     def archive(self, path: str) -> FileInfo:
@@ -376,6 +591,7 @@ class Storage:
             c.execute(
                 files.update().where(self._db.scoped, files.c.path == path).values(archived=value)
             )
+            self._db.changed(c, files, path)
             return self._db.lookup(c, path).info
 
     def delete(self, path: str, *, expected_sha256: str) -> None:
@@ -408,6 +624,12 @@ class Storage:
                     row = c.execute(sa.select(garbage).where(due, garbage.c.key == key)).first()
                     if row is None:
                         continue
+                    if row.remote:
+                        from .multipart import abort
+
+                        abort(c, self, key)
+                        if self._db.recovery:
+                            self._db.recovery.remove_index(c, key)
                     (self._objects if row.remote else self._local).remove(key)
                     (self._replicas / key).unlink(missing_ok=True)
                     if self._cache:
@@ -417,6 +639,12 @@ class Storage:
                     )
                     c.execute(
                         shares.delete().where(shares.c.space == self._space, shares.c.id == key)
+                    )
+                    c.execute(
+                        crypto_objects.delete().where(
+                            crypto_objects.c.space == self._space,
+                            crypto_objects.c.key == key,
+                        )
                     )
                     self._db.dequeue(c, key)
                 count += 1

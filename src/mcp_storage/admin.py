@@ -6,10 +6,13 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import sqlalchemy as sa
 
+from .adaptive import Diagnostics
+from .audit import AuditItem, Auditor, AuditPage
 from .catalog import blobs, files, garbage
 from .model import Conflict, Invalid, Permission, logical, page_size
 from .schema import history, policy, shares, transfers
@@ -60,6 +63,7 @@ class Stats:
 class Administration:
     def __init__(self, storage: "Storage"):
         self.s = storage
+        self._auditor = Auditor(storage)
         self.db = storage._db
         self.space = storage._space
 
@@ -198,9 +202,23 @@ class Administration:
         """Read the entire authoritative object and verify its original SHA-256."""
         self.s._require(Permission.MANAGE, Permission.READ)
         rec = self.s._record(path)
-        for _ in self.s._provider(rec).stream(rec):
-            pass
+        self.s._verify_record(rec)
         return {"sha256": rec.info.sha256, "status": "verified"}
+
+    def audit_recovery(
+        self, *, limit: int = 100, cursor: str | None = None, repair: bool = False
+    ) -> AuditPage:
+        """Verify one page of published references, payloads and local frame indexes."""
+        return self._auditor.page(limit, cursor, repair)
+
+    def repair_file(self, path: str, *, source: Path | None = None) -> AuditItem:
+        """Repair a recoverable mapping, optionally supplying a matching local original."""
+        return self._auditor.repair_file(path, source)
+
+    def transfer_diagnostics(self) -> Diagnostics:
+        """Return aggregate transfer counters without paths, provider IDs or payloads."""
+        self.s._require(Permission.MANAGE)
+        return self.s._pool.diagnostics()
 
     def health(self) -> dict[str, bool]:
         """Check the catalog and provider access without publishing a probe object."""
@@ -244,6 +262,11 @@ class Administration:
         """Collect expired resources. Age-based trash and history pruning must be configured."""
         self.s._require(Permission.MANAGE)
         page_size(limit)
+        release_error = None
+        try:
+            self.s.lifecycle._reconcile_releases(limit)
+        except Exception as exc:
+            release_error = exc
         removed = old = 0
         if self.s._retention is not None:
             self.s._require(Permission.DELETE)
@@ -251,9 +274,12 @@ class Administration:
             removed = self.s.versions._expire(cutoff, True, limit)
             old = self.s.versions._expire(cutoff, False, limit)
         expired = self.s.transfers._expire(limit)
+        collected = self.s.collect(limit)
+        if release_error is not None:
+            raise release_error
         return {
             "trash": removed,
             "versions": old,
             "transfers": expired,
-            "objects": self.s.collect(limit),
+            "objects": collected,
         }

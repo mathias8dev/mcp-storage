@@ -1,6 +1,6 @@
 import { formatFileSize } from "@marimo-team/react-finder";
 import { useEffect, useState } from "react";
-import { BUFFERED_DOWNLOAD_LIMIT, type Revision, type Share, type StorageClient, type StoredFile } from "./storage";
+import { bufferedDownloadBudget, type Revision, type Share, type StorageClient, type StoredFile } from "./storage";
 
 export function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : "The storage operation failed";
@@ -30,7 +30,7 @@ function saveBlob(blob: Blob, name: string) {
 }
 
 export async function downloadFile(client: StorageClient, file: StoredFile, name: string) {
-  if (file.size <= BUFFERED_DOWNLOAD_LIMIT) {
+  if (file.size <= bufferedDownloadBudget()) {
     saveBlob(await client.downloadBlob(file), name);
     return;
   }
@@ -50,10 +50,11 @@ export async function downloadFile(client: StorageClient, file: StoredFile, name
   throw new Error("Use a signed link to download this file, or open the manager in a browser with streamed downloads");
 }
 
-export function Revisions({ client, file, onRestore }: {
+export function Revisions({ client, file, restoreFile, disabled = false }: {
   client: StorageClient;
   file?: StoredFile;
-  onRestore: () => void;
+  restoreFile: (entry: Revision) => Promise<void>;
+  disabled?: boolean;
 }) {
   const path = file?.path ?? null;
   const [entries, setEntries] = useState<Revision[]>([]);
@@ -97,10 +98,9 @@ export function Revisions({ client, file, onRestore }: {
     setPending(true);
     setError("");
     try {
-      await client.restore(confirm, file);
+      await restoreFile(confirm);
       setConfirm(undefined);
       setGeneration(n => n + 1);
-      onRestore();
     } catch (error) {
       setError(errorMessage(error));
       setPending(false);
@@ -118,10 +118,10 @@ export function Revisions({ client, file, onRestore }: {
         <span className="muted">{formatFileSize(entry.file.size)}</span>
       </div>
       {client.has(file ? "restore_version" : "restore_trash") &&
-        <button disabled={pending} onClick={() => setConfirm(entry)}>Restore</button>}
+        <button disabled={pending || disabled} onClick={() => setConfirm(entry)}>Restore</button>}
     </div>)}
     {cursor && <button className="more" onClick={more} disabled={pending}>Load more</button>}
-    {confirm && <Confirm label="Restore file" pending={pending} cancel={() => setConfirm(undefined)} confirm={restore}>
+    {confirm && <Confirm label="Restore file" pending={pending || disabled} cancel={() => setConfirm(undefined)} confirm={restore}>
       {file ? "The current file will be kept as a previous version." : confirm.file.path}
     </Confirm>}
   </section>;
@@ -144,12 +144,13 @@ export function Confirm({ label, pending, cancel, confirm, children }: {
   </div>;
 }
 
-export function Details({ file, name, client, close, refresh, history, setHistory }: {
+export function Details({ file, name, client, close, restoreFile, restoring, history, setHistory }: {
   file: StoredFile;
   name: string;
   client: StorageClient;
   close: () => void;
-  refresh: () => void;
+  restoreFile: (entry: Revision) => Promise<void>;
+  restoring: boolean;
   history: boolean;
   setHistory: (open: boolean) => void;
 }) {
@@ -159,7 +160,8 @@ export function Details({ file, name, client, close, refresh, history, setHistor
   const [share, setShare] = useState<Share>();
   const type = previews[name.split(".").at(-1)?.toLowerCase() ?? ""];
   const previewSize = type === "text/plain" ? 256 * 1024 : 12 * 1024 * 1024;
-  const canPreview = client.has("download_file") && Boolean(type) && file.size <= previewSize;
+  const canPreview = client.has("download_file") && Boolean(type) && file.size <= Math.min(previewSize, bufferedDownloadBudget());
+  const disabled = busy || restoring;
 
   useEffect(() => {
     if (preview?.url) return () => URL.revokeObjectURL(preview.url);
@@ -207,17 +209,17 @@ export function Details({ file, name, client, close, refresh, history, setHistor
       </div>)}
     </dl>
     <div className="actions detail-actions">
-      {client.has("download_file") && <button disabled={busy} onClick={() => run(() => downloadFile(client, file, name))}>Download</button>}
-      {canPreview && <button disabled={busy} onClick={() => run(openPreview)}>{preview ? "Hide preview" : "Preview"}</button>}
-      {client.has("export_file") && !share && <button disabled={busy} onClick={() => run(async () => setShare(await client.makeShare(file)))}>Create link</button>}
-      {client.has("list_versions") && <button aria-expanded={history} onClick={() => setHistory(!history)}>Versions</button>}
+      {client.has("download_file") && <button disabled={disabled} onClick={() => run(() => downloadFile(client, file, name))}>Download</button>}
+      {canPreview && <button disabled={disabled} onClick={() => run(openPreview)}>{preview ? "Hide preview" : "Preview"}</button>}
+      {client.has("export_file") && !share && <button disabled={disabled} onClick={() => run(async () => setShare(await client.makeShare(file)))}>Create link</button>}
+      {client.has("list_versions") && <button disabled={restoring} aria-expanded={history} onClick={() => setHistory(!history)}>Versions</button>}
     </div>
     {share && <div className="share">
       <label htmlFor="file-link">Link expires {new Date(share.expires_at * 1000).toLocaleTimeString()}</label>
       <input id="file-link" readOnly value={share.url} onFocus={event => event.currentTarget.select()} />
       <div className="actions">
-        <button disabled={busy} onClick={() => run(() => client.openLink(share.url))}>Open link</button>
-        {client.has("revoke_share") && <button disabled={busy} onClick={() => run(async () => {
+        <button disabled={disabled} onClick={() => run(() => client.openLink(share.url))}>Open link</button>
+        {client.has("revoke_share") && <button disabled={disabled} onClick={() => run(async () => {
           await client.revoke(share.share_id);
           setShare(undefined);
         })}>Revoke</button>}
@@ -225,6 +227,6 @@ export function Details({ file, name, client, close, refresh, history, setHistor
     </div>}
     {busy && <p className="muted" role="status">Working…</p>}
     {error && <p className="error" role="alert">{error}</p>}
-    {history && <Revisions key={file.sha256} client={client} file={file} onRestore={refresh} />}
+    {history && <Revisions key={file.sha256} client={client} file={file} restoreFile={restoreFile} disabled={disabled} />}
   </aside>;
 }
