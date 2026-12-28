@@ -15,7 +15,9 @@ from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from .backup import Snapshots, list_snapshots, restore_snapshot, snapshot
+from .audit import AuditItem
+from .backup import Snapshots, list_snapshots, restore_snapshot, snapshot, verify_recovery
+from .backup_jobs import BackupStatus, backup_status
 from .model import (
     Compression,
     FileInfo,
@@ -70,6 +72,7 @@ def register_storage_tools(
         read: bool = False,
         destructive: bool = False,
         external: bool = False,
+        description: str | None = None,
     ) -> None:
         if not (core if enabled is None else group in enabled) or not storage.allows(*required):
             return
@@ -87,6 +90,7 @@ def register_storage_tools(
         server.add_tool(
             handler,
             name=prefix + name,
+            description=description,
             structured_output=True,
             meta=meta,
             annotations=ToolAnnotations(
@@ -171,6 +175,18 @@ def register_storage_tools(
         """Restore an explicit snapshot into an empty or identical namespace."""
         return {"files": restore_snapshot(storage, snapshot_id)}
 
+    def repair_file(path: str) -> AuditItem:
+        """Repair a Cloud recovery reference, index or payload using the data already available."""
+        return storage.admin.repair_file(path)
+
+    def verify_backup(snapshot_id: str) -> dict[str, int]:
+        """Verify a Restic snapshot by restoring it into a disposable catalog."""
+        return {"files": verify_recovery(storage, snapshot_id)}
+
+    def scheduled_backup_status() -> BackupStatus:
+        """Read the host's scheduled Restic backup status."""
+        return backup_status(storage)
+
     r, w, d, m, share = (
         Permission.READ,
         Permission.WRITE,
@@ -217,6 +233,47 @@ def register_storage_tools(
     if storage.cloud and not storage._db.encrypted and find_spec("botocore"):
         add(group, "sign_upload_part", tx.sign_part, w, share, external=True)
 
+    jobs = storage.jobs
+    add(
+        group,
+        "job_status",
+        jobs.status,
+        r,
+        m,
+        read=True,
+        description="Read a durable transfer job.",
+    )
+    add(
+        group,
+        "list_jobs",
+        jobs.list_jobs,
+        r,
+        m,
+        read=True,
+        description="Page through durable transfer jobs by ID.",
+    )
+    add(group, "retry_job", jobs.retry, r, m, description="Requeue an interrupted transfer job.")
+    add(
+        group,
+        "cancel_job",
+        jobs.cancel,
+        r,
+        m,
+        destructive=True,
+        description="Cancel an unfinished transfer job.",
+    )
+    add(group, "discard_job_work", jobs.discard_work, r, m, destructive=True)
+    add(
+        group,
+        "run_pending_jobs",
+        jobs.run_pending,
+        r,
+        w,
+        m,
+        external=True,
+        description="Run one worker pass on eligible durable transfer jobs.",
+    )
+
     life = storage.lifecycle
     if storage.cloud and not storage._db.encrypted:
         add(Feature.SHARING, "share_file", life.share, r, share, external=True, core=True)
@@ -234,6 +291,16 @@ def register_storage_tools(
         add(Feature.LIFECYCLE, "offload_file", life.offload, r, w, destructive=True)
         add(Feature.LIFECYCLE, "hydrate_file", life.hydrate, r, w)
         add(Feature.LIFECYCLE, "evict_file", life.evict, r, w, destructive=True)
+        add(
+            Feature.LIFECYCLE,
+            "evict_files",
+            life.evict_many,
+            r,
+            w,
+            destructive=True,
+            external=True,
+            description="Verify remote data and release the local SDK replicas for these paths.",
+        )
     add(Feature.LIFECYCLE, "compress_file", life.compress, r, m, destructive=True)
 
     group = Feature.VERSIONING
@@ -250,12 +317,63 @@ def register_storage_tools(
     add(group, "stats", admin.stats, r, m, read=True)
     add(group, "transfer_diagnostics", admin.transfer_diagnostics, m, read=True)
     add(group, "get_quota", admin.quota, m, read=True)
+    add(group, "set_quota", admin.set_quota, m)
     add(group, "analyze_usage", admin.analyze, r, m, read=True)
     add(group, "find_duplicates", admin.duplicates, r, m, read=True)
     add(group, "verify_integrity", admin.verify, r, m, read=True)
+    if storage._db.recovery is not None:
+        can_repair = storage.allows(w)
+        add(
+            group,
+            "audit_recovery",
+            admin.audit_recovery,
+            r,
+            m,
+            read=not can_repair,
+            destructive=can_repair,
+            external=True,
+        )
+        add(group, "repair_file", repair_file, r, w, m, destructive=True, external=True)
+    add(
+        group,
+        "clear_cache",
+        storage.clear_cache,
+        m,
+        destructive=True,
+        description="Drop the SDK read cache and return the number of removed entries.",
+    )
+    add(group, "collect_garbage", storage.collect, m, destructive=True, external=storage.cloud)
     if storage._retention is None or storage.allows(d):
         add(group, "cleanup", admin.cleanup, m, destructive=True)
     add(group, "health", admin.health, m, read=True)
-    add(Feature.BACKUP, "backup", backup, r, m, external=True)
-    add(Feature.BACKUP, "list_backups", list_backups, r, m, read=True, external=True)
-    add(Feature.BACKUP, "restore_backup", restore_backup, r, w, m, external=True, destructive=True)
+    group = Feature.BACKUP
+    add(group, "backup", backup, r, m, external=True)
+    add(group, "list_backups", list_backups, r, m, read=True, external=True)
+    add(group, "restore_backup", restore_backup, r, w, m, external=True, destructive=True)
+    add(group, "backup_status", scheduled_backup_status, r, m, read=True)
+    add(group, "verify_backup", verify_backup, r, m, read=True, external=True)
+
+    watches = storage.backups
+    add(
+        group,
+        "watch_status",
+        watches.status,
+        r,
+        w,
+        m,
+        read=True,
+        description="Read the status of a watch registered by the host.",
+    )
+    add(group, "scan_watch", watches.scan, r, w, d, m, destructive=True, external=storage.cloud)
+    add(group, "unwatch", watches.unwatch, r, w, d, m, destructive=True)
+    add(
+        group,
+        "run_pending_watches",
+        watches.run_pending,
+        r,
+        w,
+        d,
+        m,
+        destructive=True,
+        external=True,
+    )

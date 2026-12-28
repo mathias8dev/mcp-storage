@@ -60,7 +60,7 @@ The host starts its usual transport. It authenticates callers and selects the na
 
 ### Tool catalog
 
-These 53 suffixes are available across eight groups. Registration intersects the selected groups with provider availability and permissions.
+These 71 suffixes are available across eight groups. Registration intersects the selected groups with provider availability and permissions.
 
 | StorageFeature | Tool suffixes | Authority |
 | --- | --- | --- |
@@ -69,11 +69,29 @@ These 53 suffixes are available across eight groups. Registration intersects the
 | FILES | `read_text`, `exists`, `write_text`, `update_file`, `append_file`, `set_metadata`, `batch_operations` | Reading needs read. Creating text needs write. Metadata needs both. Replacing, appending and batches require both plus delete. |
 | DIRECTORIES | `create_directory`, `move_directory`, `copy_directory`, `delete_directory`, `tree`, `directory_size` | Create needs write, listing needs read, copy needs both. Move also needs delete. Recursive deletion needs read and delete. |
 | TRANSFERS | `prepare_upload`, `upload_part`, `transfer_status`, `complete_upload`, `abort_upload`, `sign_upload_part`, `import_url` | Write. Direct uploads also require share, a bucket and botocore. Imports require an explicit origin allowlist. |
+| TRANSFERS | `job_status`, `list_jobs`, `retry_job`, `cancel_job`, `discard_job_work`, `run_pending_jobs` | Read and manage. A worker pass also requires write. |
 | SHARING | `share_file`, `export_file`, `revoke_share` | Cloud and share. Issuing links also requires read. |
 | VERSIONING | `trash_file`, `list_trash`, `restore_trash`, `empty_trash`, `list_versions`, `restore_version` | Delete to trash, read to list, both read and write to recover. Replacing a revision also needs delete. Emptying requires delete and manage. |
-| LIFECYCLE | `offload_file`, `hydrate_file`, `evict_file`, `compress_file` | Read and write for cloud placement. Recompression requires read and manage. |
+| LIFECYCLE | `offload_file`, `hydrate_file`, `evict_file`, `evict_files`, `compress_file` | Read and write for cloud placement or eviction. Recompression requires read and manage. |
 | ADMIN | `stats`, `get_quota`, `analyze_usage`, `find_duplicates`, `verify_integrity`, `cleanup`, `health`, `transfer_diagnostics` | Manage, plus read for statistics, breakdowns and verification. Retention pruning also needs delete. |
-| BACKUP | `backup`, `list_backups`, `restore_backup` | Read and manage. Recovery also needs write. Configure Restic in the host first. |
+| ADMIN | `set_quota`, `clear_cache`, `collect_garbage` | Manage. |
+| ADMIN | `audit_recovery`, `repair_file` | Cloud recovery, read and manage. Any repair also requires write. |
+| BACKUP | `backup`, `list_backups`, `restore_backup`, `verify_backup`, `backup_status` | Read and manage. Restoring into the active namespace also needs write. The host configures the Restic repository and schedule. |
+| BACKUP | `watch_status`, `scan_watch`, `unwatch`, `run_pending_watches` | Read, write and manage. Scanning, removing a watch and running a worker pass also need delete. |
+
+Use `ident` for job actions and `after` with `limit` to page through jobs by
+ID. A worker pass accepts `limit` and an optional `timeout`. Watch actions take
+the `watch` ID returned by a watch the host registered. `scan_watch` accepts
+`limit` and `force`. A watch worker pass accepts `limit` and `timeout`.
+
+Use `audit_recovery(limit=100, cursor=None, repair=False)` for a page of
+findings and `repair_file(path)` for one existing Cloud file. Use
+`verify_backup(snapshot_id)` to check a Restic snapshot using a disposable
+restore and `backup_status()` to inspect the scheduled backup.
+
+MCP calls accept logical catalog paths and IDs. Host code registers watch
+sources and local transfer paths, supplies originals for repair or release,
+and chooses filesystem destinations for recovery.
 
 ### Files, revisions and directories
 

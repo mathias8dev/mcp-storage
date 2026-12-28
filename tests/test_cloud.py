@@ -235,7 +235,8 @@ def test_direct_put(factory, cloud, prefix):
     assert b"".join(store.iter_bytes("p")) == data
 
 
-def test_complete_tool_catalog_and_export(factory, cloud):
+@pytest.mark.parametrize("cloud_recovery", [False, True])
+def test_complete_tool_catalog_and_export(factory, cloud, cloud_recovery):
     import asyncio
 
     from mcp.server.fastmcp import FastMCP
@@ -245,7 +246,7 @@ def test_complete_tool_catalog_and_export(factory, cloud):
     from mcp_storage.tools import register_storage_tools
 
     app = FastMCP("full")
-    s = factory(s3=cloud[0], import_hosts=("files.example.org",))
+    s = factory(s3=cloud[0], import_hosts=("files.example.org",), cloud_recovery=cloud_recovery)
     register_storage_tools(app, s, features=StorageFeature)
     names = [
         "list_files",
@@ -277,6 +278,12 @@ def test_complete_tool_catalog_and_export(factory, cloud):
         "abort_upload",
         "transfer_status",
         "import_url",
+        "job_status",
+        "list_jobs",
+        "retry_job",
+        "cancel_job",
+        "discard_job_work",
+        "run_pending_jobs",
         "export_file",
         "share_file",
         "revoke_share",
@@ -289,10 +296,14 @@ def test_complete_tool_catalog_and_export(factory, cloud):
         "offload_file",
         "hydrate_file",
         "evict_file",
+        "evict_files",
         "compress_file",
         "stats",
         "transfer_diagnostics",
         "get_quota",
+        "set_quota",
+        "clear_cache",
+        "collect_garbage",
         "analyze_usage",
         "find_duplicates",
         "verify_integrity",
@@ -300,8 +311,16 @@ def test_complete_tool_catalog_and_export(factory, cloud):
         "backup",
         "list_backups",
         "restore_backup",
+        "backup_status",
+        "verify_backup",
+        "watch_status",
+        "scan_watch",
+        "unwatch",
+        "run_pending_watches",
         "health",
     ]
+    if cloud_recovery:
+        names.extend(["audit_recovery", "repair_file"])
     content = b"test" * 10000
     f = s.save("media", content, compression=Compression.ARCHIVE)
 

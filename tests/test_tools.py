@@ -1,10 +1,14 @@
 import asyncio
 import base64
+import os
+import shutil
+import subprocess
 
+import pytest
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.memory import create_connected_server_and_client_session
 
-from mcp_storage import Permission
+from mcp_storage import Permission, StorageFeature
 from mcp_storage.tools import register_storage_tools
 
 
@@ -83,8 +87,6 @@ def test_redaction(factory, monkeypatch):
 
 def test_extended_protocol(factory):
     import hashlib
-
-    from mcp_storage import StorageFeature
 
     app = FastMCP("workshop")
 
@@ -175,8 +177,6 @@ def test_extended_protocol(factory):
 
 
 def test_feature_and_permission_intersection(factory):
-    from mcp_storage import StorageFeature
-
     app = FastMCP("reader")
     register_storage_tools(app, factory(permissions=[Permission.READ]), features=StorageFeature)
 
@@ -201,5 +201,135 @@ def test_feature_and_permission_intersection(factory):
                 t.annotations.readOnlyHint and not t.annotations.destructiveHint for t in tools
             )
             assert (await client.call_tool("storage_cleanup", {})).isError
+
+    asyncio.run(scenario())
+
+
+def test_mcp_operates_host_registered_jobs_and_watches(factory, tmp_path):
+    store = factory(root=tmp_path / "store")
+    original = tmp_path / "original"
+    original.write_bytes(b"job contents")
+    job = store.jobs.enqueue_upload("video", original)
+    incoming = tmp_path / "incoming"
+    incoming.mkdir()
+    (incoming / "episode.txt").write_text("watch contents")
+    watch = store.backups.watch(incoming, "archive")
+    app = FastMCP("host")
+    register_storage_tools(
+        app, store, features={StorageFeature.TRANSFERS, StorageFeature.BACKUP, StorageFeature.ADMIN}
+    )
+
+    async def scenario():
+        async with create_connected_server_and_client_session(app) as client:
+            tools = {t.name: t for t in (await client.list_tools()).tools}
+            assert tools["storage_job_status"].annotations.readOnlyHint
+            assert tools["storage_cancel_job"].annotations.destructiveHint
+            assert tools["storage_unwatch"].annotations.destructiveHint
+            assert not tools["storage_run_pending_watches"].annotations.readOnlyHint
+            for name in ("watch", "enqueue_upload", "enqueue_download", "release_source"):
+                assert "storage_" + name not in tools
+
+            async def call(name, **args):
+                result = await client.call_tool("storage_" + name, args)
+                assert not result.isError, result.content
+                return result.structuredContent
+
+            assert (await call("job_status", ident=job.id))["state"] == "queued"
+            assert (await call("list_jobs", limit=1, after=""))["result"][0]["id"] == job.id
+            assert (await call("cancel_job", ident=job.id))["state"] == "cancelled"
+            await call("discard_job_work", ident=job.id)
+            assert (await call("retry_job", ident=job.id))["state"] == "queued"
+            assert (await call("run_pending_jobs", limit=1, timeout=5))["result"][0][
+                "state"
+            ] == "done"
+            assert store.read("video") == b"job contents"
+
+            assert (await call("watch_status", watch=watch))["generation"] == 0
+            assert (await call("scan_watch", watch=watch, limit=10, force=True))["result"]
+            assert (await call("run_pending_watches", limit=10, timeout=5))["result"][0][
+                "state"
+            ] == "done"
+            assert store.read("archive/episode.txt") == b"watch contents"
+            await call("unwatch", watch=watch)
+            assert (await client.call_tool("storage_watch_status", {"watch": watch})).isError
+
+            assert (await call("backup_status"))["state"] == "idle"
+            assert (await call("set_quota", limit_bytes=1024))["limit_bytes"] == 1024
+            assert (await call("clear_cache"))["result"] == 0
+            assert (await call("collect_garbage", limit=1))["result"] == 0
+            assert "storage_audit_recovery" not in tools
+            assert "storage_repair_file" not in tools
+
+    asyncio.run(scenario())
+
+
+def test_mcp_audit_repair_and_batch_eviction(factory, cloud):
+    s3, bucket = cloud
+    store = factory(s3=s3, cloud_recovery=True)
+    file = store.save("movie", b"cloud payload")
+    store.lifecycle.hydrate("movie")
+    key = f"{store._space}/_mcs/v1/files/movie.json"
+    bucket.delete_object(Bucket=s3.bucket, Key=key)
+
+    reader = FastMCP("auditor")
+    register_storage_tools(
+        reader,
+        factory(s3=s3, cloud_recovery=True, permissions={Permission.READ, Permission.MANAGE}),
+        features={StorageFeature.ADMIN, StorageFeature.TRANSFERS, StorageFeature.BACKUP},
+    )
+    writer = FastMCP("operator")
+    register_storage_tools(writer, store, features={StorageFeature.ADMIN, StorageFeature.LIFECYCLE})
+
+    async def scenario():
+        async with create_connected_server_and_client_session(reader) as client:
+            tools = {t.name: t for t in (await client.list_tools()).tools}
+            assert tools["storage_audit_recovery"].annotations.readOnlyHint
+            assert "storage_repair_file" not in tools
+            assert "storage_run_pending_jobs" not in tools
+            assert "storage_scan_watch" not in tools
+            audit = await client.call_tool("storage_audit_recovery", {"limit": 1})
+            assert not audit.isError, audit.content
+            assert audit.structuredContent["items"][0]["issues"] == ["missing_reference"]
+            denied = await client.call_tool("storage_audit_recovery", {"repair": True})
+            assert denied.isError
+        async with create_connected_server_and_client_session(writer) as client:
+            tools = {t.name: t for t in (await client.list_tools()).tools}
+            assert all(tool.outputSchema and tool.description for tool in tools.values())
+            assert not tools["storage_audit_recovery"].annotations.readOnlyHint
+            assert tools["storage_repair_file"].inputSchema["properties"].keys() == {"path"}
+            fixed = await client.call_tool("storage_repair_file", {"path": "movie"})
+            assert not fixed.isError, fixed.content
+            assert fixed.structuredContent["repaired"] == ["missing_reference"]
+            evicted = await client.call_tool("storage_evict_files", {"paths": ["movie"]})
+            assert not evicted.isError, evicted.content
+            assert evicted.structuredContent["result"][0]["sha256"] == file.sha256
+            assert store.read("movie") == b"cloud payload"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(shutil.which("restic") is None, reason="Restic CLI is optional")
+def test_mcp_verifies_a_restic_snapshot(factory, tmp_path, monkeypatch):
+    for name in list(os.environ):
+        if name.startswith("RESTIC_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("RESTIC_REPOSITORY", str(tmp_path / "repo"))
+    monkeypatch.setenv("RESTIC_PASSWORD", "isolated-mcp-test")
+    monkeypatch.setenv("RESTIC_CACHE_DIR", str(tmp_path / "cache"))
+    subprocess.run(["restic", "init"], check=True, capture_output=True)
+    store = factory(root=tmp_path / "catalog")
+    store.save("document.txt", b"verified backup")
+    app = FastMCP("restic")
+    register_storage_tools(app, store, features={StorageFeature.BACKUP})
+
+    async def scenario():
+        async with create_connected_server_and_client_session(app) as client:
+            created = await client.call_tool("storage_backup", {})
+            assert not created.isError, created.content
+            verified = await client.call_tool(
+                "storage_verify_backup", {"snapshot_id": created.structuredContent["snapshot_id"]}
+            )
+            assert not verified.isError, verified.content
+            assert verified.structuredContent == {"files": 1}
 
     asyncio.run(scenario())
