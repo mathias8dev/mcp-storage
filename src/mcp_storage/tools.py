@@ -24,6 +24,7 @@ from .model import (
     Invalid,
     Permission,
     StorageError,
+    UploadPolicy,
 )
 from .model import StorageFeature as Feature
 from .payload import INLINE_LIMIT
@@ -47,6 +48,17 @@ def _decode(data_base64: str, limit: int = INLINE_LIMIT) -> bytes:
     if len(data) > limit:
         raise Invalid("Part exceeds the inline limit")
     return data
+
+
+def strict_tool(server: FastMCP, name: str) -> None:
+    """Keep the advertised schema and FastMCP's runtime model in sync."""
+    tool = server._tool_manager.get_tool(name)
+    if tool is None:
+        raise Invalid("Tool registration failed")
+    model = tool.fn_metadata.arg_model
+    model.model_config["extra"] = "forbid"
+    model.model_rebuild(force=True)
+    tool.parameters = model.model_json_schema(by_alias=True)
 
 
 def register_storage_tools(
@@ -98,6 +110,8 @@ def register_storage_tools(
             ),
         )
 
+        strict_tool(server, prefix + name)
+
     def file_info(path: str) -> FileInfo:
         """Inspect a file and obtain its current SHA-256 digest."""
         return storage.stat(path)
@@ -105,23 +119,29 @@ def register_storage_tools(
     def save_file(
         path: str, data_base64: str, compression: Compression = Compression.AUTO
     ) -> FileInfo:
-        """Create a file up to 256 KiB. Use prepare_upload for larger files."""
-        return storage.save(path, _decode(data_base64), compression=compression)
+        """Create a file within the host inline budget. Use prepare_upload for larger files."""
+        return storage.save(path, _decode(data_base64, inline), compression=compression)
 
     def update_file(
         path: str,
         data_base64: str,
         expected_sha256: str,
         compression: Compression = Compression.AUTO,
+        policy: UploadPolicy = UploadPolicy.VERSIONED,
     ) -> FileInfo:
-        """Replace active content up to 256 KiB and keep the previous revision."""
-        return storage.save(
-            path, _decode(data_base64), compression=compression, replace_sha256=expected_sha256
+        """Replace active content under the chosen retention policy, checking the prior digest."""
+        return storage.update(
+            path, _decode(data_base64, inline), expected_sha256, compression, policy
         )
 
-    def append_file(path: str, data_base64: str, expected_sha256: str) -> FileInfo:
-        """Append up to 256 KiB to the specified revision."""
-        return storage.append(path, _decode(data_base64), expected_sha256)
+    def append_file(
+        path: str,
+        data_base64: str,
+        expected_sha256: str,
+        policy: UploadPolicy = UploadPolicy.VERSIONED,
+    ) -> FileInfo:
+        """Append within the host inline budget to the specified revision."""
+        return storage.append(path, _decode(data_base64, inline), expected_sha256, policy)
 
     def download_file(
         path: str,
@@ -152,7 +172,7 @@ def register_storage_tools(
         return {"exists": storage.exists(path)}
 
     def read_text(path: str) -> dict[str, str]:
-        """Read a complete UTF-8 document up to 256 KiB."""
+        """Read a complete UTF-8 document within the host inline budget."""
         return {"text": storage.read_text(path)}
 
     def upload_part(upload_id: str, position: int, data_base64: str) -> dict[str, int]:
@@ -225,7 +245,7 @@ def register_storage_tools(
     tx = storage.transfers
     add(group, "prepare_upload", tx.prepare, w)
     add(group, "upload_part", upload_part, w)
-    add(group, "complete_upload", tx.complete, w)
+    add(group, "complete_upload", tx.complete, w, destructive=True)
     add(group, "abort_upload", tx.abort, w, destructive=True)
     add(group, "transfer_status", tx.status, w, read=True)
     if storage._import_hosts:
@@ -354,6 +374,14 @@ def register_storage_tools(
     add(group, "verify_backup", verify_backup, r, m, read=True, external=True)
 
     watches = storage.backups
+    if watches.providers:
+        add(
+            group, "watch_folder", watches.watch_folder, r, w, d, m, destructive=True, external=True
+        )
+    add(group, "list_watches", watches.list_watches, r, w, m, read=True)
+    add(group, "update_watch", watches.update, r, w, d, m, destructive=True, external=True)
+    add(group, "pause_watch", watches.pause, r, w, d, m, destructive=True)
+    add(group, "resume_watch", watches.resume, r, w, d, m, destructive=True, external=True)
     add(
         group,
         "watch_status",

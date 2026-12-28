@@ -307,3 +307,14 @@ kbd {
   border-bottom: 1px solid var(--line);
 }
 .shortcut-list dd { margin: 0; }
+
+select, textarea { font: inherit; background: var(--surface); color: var(--ink); padding: .5rem; border: 1px solid var(--line); border-radius: .5rem; max-width: 100%; }
+.storage-panel { background: var(--surface); color: var(--ink); width: min(94vw, 42rem); max-height: 85vh; border: 1px solid var(--line); border-radius: 1rem; padding: 1rem 1.25rem; overflow-wrap: anywhere; }
+.storage-panel::backdrop { background: #17143773; }
+.storage-panel header { margin-bottom: 1rem; }
+.storage-panel header h2 { margin-right: auto; }
+.op-form { padding: .25rem 0; border: 0; min-width: 0; display: grid; gap: .75rem; }
+.op-form label:not(.check) { display: grid; gap: .3rem; font-size: .92rem; }
+.op-form article, .op-form section { padding: .85rem; display: grid; gap: .55rem; background: var(--canvas); border: 1px solid var(--line); border-radius: .65rem; }
+.op-form pre { max-height: 12rem; overflow: auto; white-space: pre-wrap; background: var(--canvas); padding: .8rem; }
+.storage-panel [role="alert"] { position: sticky; top: 0; background: var(--surface); padding: .5rem; z-index: 1; }

@@ -199,3 +199,55 @@ def test_release_batch_accepts_more_than_a_catalog_page(factory, tmp_path, monke
     assert s.lifecycle.release_sources(inputs) == [path for path, _, _ in inputs]
     assert released == inputs
     assert s.lifecycle.release_sources([]) == []
+
+
+def test_cancelled_sink_discards_only_unpublished_work_and_can_restart(factory):
+    store = factory()
+    data = b"restored content"
+    item = store.save("clip", data)
+    partial = bytearray(data[:4])
+    released = []
+    output = []
+
+    class Sink:
+        interrupted = True
+
+        def resume(self):
+            return len(partial)
+
+        def append(self, offset, part):
+            assert offset == len(partial)
+            if self.interrupted:
+                raise ConnectionError("retry later")
+            partial.extend(part)
+
+        def commit(self):
+            assert partial == data
+            output.append(bytes(partial))
+            partial.clear()
+
+        def discard(self):
+            released.append(bytes(partial))
+            partial.clear()
+
+    sink = Sink()
+
+    def resolve(ident, path, size, sha):
+        assert (ident, path, size, sha) == (job.id, "out", item.size, item.sha256)
+        return sink
+
+    store.jobs.register_sink("workspace", resolve)
+    job = store.jobs.restore("clip", "out", provider="workspace")
+    (waiting,) = store.jobs.run_pending()
+    assert waiting.state == JobState.WAITING and waiting.confirmed == 4
+    with pytest.raises(Conflict):
+        store.jobs.discard_work(job.id)
+    assert not released
+    cancelled = store.jobs.cancel(job.id)
+    assert cancelled.state == JobState.CANCELLED and cancelled.confirmed == 0
+    assert released == [data[:4]] and not output
+    sink.interrupted = False
+    store.jobs.retry(job.id)
+    assert store.jobs.run_pending()[0].state == JobState.DONE
+    store.jobs.discard_work(job.id)
+    assert output == [data] and released == [data[:4]]

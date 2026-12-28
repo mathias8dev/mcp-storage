@@ -333,3 +333,50 @@ def test_mcp_verifies_a_restic_snapshot(factory, tmp_path, monkeypatch):
             assert verified.structuredContent == {"files": 1}
 
     asyncio.run(scenario())
+
+
+def test_strict_tool_input_and_effects(factory):
+    server = FastMCP("strict")
+    store = factory()
+    register_storage_tools(server, store, features=StorageFeature)
+    item = store.save("doc", b"before")
+
+    async def scenario():
+        async with create_connected_server_and_client_session(server) as client:
+            response = await client.call_tool(
+                "storage_update_file",
+                dict(
+                    path="doc",
+                    data_base64="YQ==",
+                    expected_sha256=item.sha256,
+                    versioning=False,
+                ),
+            )
+            assert response.isError
+            assert store.read("doc") == b"before"
+            response = await client.call_tool(
+                "storage_scan_watch", dict(watch="missing", versioning=False)
+            )
+            assert response.isError and "versioning" in str(response.content)
+            updated = await client.call_tool(
+                "storage_write_text",
+                dict(path="doc", text="next", expected_sha256=item.sha256, policy="versioned"),
+            )
+            assert not updated.isError
+            assert len(store.versions.list_versions("doc").entries) == 1
+            appended = await client.call_tool(
+                "storage_append_file",
+                dict(
+                    path="doc",
+                    data_base64="IQ==",
+                    expected_sha256=updated.structuredContent["sha256"],
+                    policy="latest_only",
+                ),
+            )
+            assert not appended.isError
+            assert store.read("doc") == b"next!"
+            assert not store.versions.list_versions("doc").entries
+            for tool in (await client.list_tools()).tools:
+                assert tool.inputSchema["additionalProperties"] is False, tool.name
+
+    asyncio.run(scenario())

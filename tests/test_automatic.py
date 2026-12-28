@@ -1,3 +1,4 @@
+import json
 import time
 from threading import Event
 from types import SimpleNamespace
@@ -469,3 +470,191 @@ def test_worker_reconciles_other_pending_writer(factory, tmp_path, cloud):
     assert result.state == JobState.DONE
     assert store.admin.audit_recovery().tree_matches
     assert store.read("first") == b"first" and store.read("second") == b"second"
+
+
+@pytest.mark.parametrize("occupied", [True, False])
+def test_aba_on_tree_and_absence(factory, tmp_path, occupied):
+    store = factory()
+    path = "tree/movie"
+    src = tmp_path / "input"
+    src.write_bytes(b"later")
+    if occupied:
+        store.save(path, b"prior")
+    store.jobs.enqueue_upload(path, src, policy=Policy.LATEST_ONLY)
+    if occupied:
+        store.directories.move("tree", "away")
+        store.directories.move("away", "tree")
+    else:
+        new = store.save(path, b"prior")
+        store.delete(path, expected_sha256=new.sha256)
+    assert store.jobs.run_pending()[0].error == "Conflict"
+    assert store.exists(path) == occupied
+
+
+def test_watch_config_and_reconciliation(factory, tmp_path):
+    s = factory(root=tmp_path / "host")
+    src = tmp_path / "captures"
+    src.mkdir()
+    item = src / "episode"
+    item.write_bytes(b"a" * 10000)
+    watch = s.backups.watch(src, "archive", policy=Policy.VERSIONED)
+    s.backups.run_pending()
+    s.backups.pause(watch)
+    item.write_bytes(b"b")
+    assert s.backups.list_watches()[0].paused
+    assert not s.backups.run_pending()
+    s.backups.update(watch, policy=Policy.LATEST_ONLY, interval_seconds=12)
+    s.lifecycle.compress("archive/episode", Compression.ARCHIVE)
+    s.backups.resume(watch)
+    s.backups.run_pending()
+    assert s.read("archive/episode") == b"b"
+    assert not s.versions.list_versions("archive/episode").entries
+    s.rename("archive/episode", "moved")
+    s.backups.scan(watch, force=True)
+    s.jobs.run_pending()
+    assert s.read("archive/episode") == s.read("moved") == b"b"
+    s.save("archive/episode", b"diverged", replace_sha256=s.stat("archive/episode").sha256)
+    s.backups.scan(watch, force=True)
+    assert s.backups.status(watch).error == "Conflict"
+    assert s.read("archive/episode") == b"diverged"
+
+
+def test_watch_isolates_directory_collision_and_cancelled_file(factory, tmp_path):
+    s = factory(root=tmp_path / "host")
+    root = tmp_path / "source"
+    (root / "occupied").mkdir(parents=True)
+    (root / "ok").write_text("ok")
+    s.save("archive/occupied", b"existing")
+    watch = s.backups.watch(root, "archive")
+    assert s.backups.scan(watch)
+    (job,) = s.jobs.list_jobs()
+    assert s.backups.status(watch).error == "Conflict"
+    s.jobs.cancel(job.id)
+    (root / "occupied").rmdir()
+    s.backups.scan(watch, force=True)
+    assert s.backups.status(watch).error == "Cancelled"
+    s.jobs.retry(job.id)
+    s.backups.run_pending()
+    assert not s.backups.status(watch).error
+    assert s.read("archive/ok") == b"ok"
+
+
+def test_reconfiguring_watch_does_not_infer_deleted_or_excluded_originals(factory, tmp_path, cloud):
+    source = tmp_path / "source"
+    (source / "keep").mkdir(parents=True)
+    (source / "keep/movie").write_bytes(b"keep")
+    (source / "release").write_bytes(b"release")
+    store = factory(root=tmp_path / "store", s3=cloud[0], cloud_recovery=True)
+    watch = store.backups.watch(source, "films")
+    store.backups.run_pending()
+    store.backups.update(watch, exclude=["keep"], release_local=True)
+    store.backups.run_pending()
+    assert not (source / "release").exists()
+    assert (source / "keep/movie").read_bytes() == b"keep"
+    (source / "keep/movie").unlink()
+    store.backups.update(watch, release_local=False, delete_remote=True)
+    store.backups.run_pending()
+    assert store.read("films/release") == b"release"
+    assert store.read("films/keep/movie") == b"keep"
+
+
+def test_failed_create_only_can_be_resolved_by_changing_watch_policy(factory, tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    original = source / "movie"
+    original.write_bytes(b"first")
+    store = factory(root=tmp_path / "store")
+    watch = store.backups.watch(source, "films", policy=Policy.CREATE_ONLY)
+    store.backups.run_pending()
+    original.write_bytes(b"edited")
+    store.backups.scan(watch, force=True)
+    (failed,) = store.backups.run_pending()
+    assert failed.state == JobState.FAILED
+    store.backups.update(watch, policy=Policy.VERSIONED)
+    store.backups.run_pending()
+    assert store.read("films/movie") == b"edited"
+    assert len(store.versions.list_versions("films/movie").entries) == 1
+
+
+def test_unowned_destination_conflict_does_not_create_new_jobs_forever(factory, tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "movie").write_bytes(b"edited")
+    store = factory(root=tmp_path / "store")
+    store.save("films/movie", b"independent")
+    watch = store.backups.watch(source, "films", policy=Policy.VERSIONED)
+    (failed,) = store.backups.run_pending()
+    assert failed.state == JobState.FAILED
+    store.backups.scan(watch, force=True)
+    assert not store.backups.run_pending()
+    assert store.read("films/movie") == b"independent"
+
+
+def test_operator_directory_watch_stays_logical_across_rebuild(factory, tmp_path, cloud):
+    import json
+    from contextlib import closing
+    from dataclasses import asdict
+
+    from mcp_storage import Conflict, Invalid
+
+    provider, client = cloud
+    source = tmp_path / "host-private"
+    (source / "films").mkdir(parents=True)
+    (source / "films/movie").write_bytes(b"movie")
+    (source / "shortcut").symlink_to(tmp_path)
+    store = factory(root=tmp_path / "catalog", s3=provider, cloud_recovery=True)
+    store.backups.register_directory("output", source)
+    with pytest.raises(Invalid):
+        store.backups.watch_folder("../", "untrusted")
+    with pytest.raises(Conflict):
+        store.backups.watch_folder("shortcut", "untrusted")
+    cfg = store.backups.watch_folder("films", "archive")
+    assert cfg.source == "films" and cfg.provider == "output"
+    store.backups.run_pending()
+    assert store.read("archive/movie") == b"movie"
+    for obj in client.list_objects_v2(Bucket=provider.bucket)["Contents"]:
+        if "/operations/" in obj["Key"]:
+            assert (
+                b"host-private"
+                not in client.get_object(Bucket=provider.bucket, Key=obj["Key"])["Body"].read()
+            )
+    with closing(
+        Storage(tmp_path / "new", namespace=store._space, s3=provider, cloud_recovery=True)
+    ) as cold:
+        cold.backups.register_directory("output", source)
+        recovered = cold.backups.status(cfg.id)
+        assert recovered.paused and "host-private" not in json.dumps(asdict(recovered))
+        cold.backups.resume(cfg.id)
+        cold.backups.run_pending()
+        assert not cold.backups.status(cfg.id).error
+
+
+@pytest.mark.parametrize("versioning", [True, False])
+def test_watch_registration_survives_07_upgrade(factory, tmp_path, versioning):
+    store = factory(root=tmp_path / "store")
+    source = tmp_path / "source"
+    source.mkdir()
+    options = dict(
+        versioning=versioning,
+        interval=300,
+        delete_remote=False,
+        release_local=False,
+        exclude=["**/*.tmp"],
+    )
+    watch = store.backups.watch(
+        source, "archive", versioning=versioning, exclude=options["exclude"]
+    )
+    with store.backups._db() as db:
+        db.execute("UPDATE watches SET options=? WHERE id=?", (json.dumps(options), watch))
+
+    def register(policy):
+        return store.backups.watch(source, "archive", policy=policy, exclude=options["exclude"])
+
+    policy = Policy.VERSIONED if versioning else Policy.LATEST_ONLY
+    assert register(policy) == watch
+    with pytest.raises(Conflict):
+        register(Policy.CREATE_ONLY)
+    store.backups.pause(watch)
+    store.backups.resume(watch)
+    assert register(policy) == watch
+    assert store.backups.status(watch).policy == policy

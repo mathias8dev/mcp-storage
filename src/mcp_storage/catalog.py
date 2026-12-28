@@ -39,6 +39,15 @@ spaces = sa.Table(
     sa.Column("backend", sa.Text, nullable=False),
     sa.Column("version", sa.Integer, nullable=False),
 )
+# Keep a fence for vacant names as well. A create/delete pair must invalidate
+# an earlier create request, even though both observations see an empty slot.
+vacancies = sa.Table(
+    "mcs_vacancies",
+    schema,
+    sa.Column("space", sa.ForeignKey(spaces.c.space), primary_key=True),
+    sa.Column("path", sa.String(1024), primary_key=True),
+    sa.Column("generation", sa.String(32), nullable=False),
+)
 blobs = sa.Table(
     "mcs_blobs",
     schema,
@@ -83,6 +92,15 @@ class Record:
     lineage: str = ""
     encryption: WrappedKey | None = None
 
+    def link(self) -> str:
+        # A logical association survives recompression, key rotation and hydration.
+        info = self.info
+        data = (info.path, self.lineage, info.sha256, info.metadata, info.archived)
+        return "link:" + hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+    def matches_link(self, value: str) -> bool:
+        return value == self.link() or value == self.revision()
+
     def revision(self) -> str:
         # Bind a queued write to the exact catalog entry, including lineage and metadata.
         item = asdict(self)
@@ -113,6 +131,18 @@ def record(row: RowMapping) -> Record:
 def upgrade(c: Connection, pg: bool) -> None:
     """Upgrade all v1 namespaces atomically under the schema creation lock."""
     v2.schema.create_all(c)
+    if "lazy" not in {col["name"] for col in sa.inspect(c).get_columns(v2.cloud_indexes.name)}:
+        c.exec_driver_sql(
+            "ALTER TABLE mcs_cloud_indexes ADD COLUMN lazy BOOLEAN NOT NULL DEFAULT FALSE"
+        )
+    upload_cols = {col["name"] for col in sa.inspect(c).get_columns(v2.transfers.name)}
+    for colname, definition in (
+        ("policy", "VARCHAR(16) NOT NULL DEFAULT 'create_only'"),
+        ("expected_sha256", "VARCHAR(64)"),
+        ("generation", "VARCHAR(32)"),
+    ):
+        if colname not in upload_cols:
+            c.exec_driver_sql(f"ALTER TABLE mcs_transfers ADD COLUMN {colname} {definition}")
     present = {col["name"] for col in sa.inspect(c).get_columns(files.name)}
     if "generation" not in present:
         c.exec_driver_sql("ALTER TABLE mcs_files ADD COLUMN generation VARCHAR(32)")
@@ -255,21 +285,56 @@ class Catalog:
             with self.locked() as c:
                 self.recovery.flush(c)
 
+    def vacate(self, c: Connection, paths: sa.Select[tuple[str]]) -> None:
+        c.execute(
+            vacancies.delete().where(vacancies.c.space == self.space, vacancies.c.path.in_(paths))
+        )
+        c.execute(
+            vacancies.insert().from_select(
+                ["space", "path", "generation"],
+                sa.select(sa.literal(self.space), paths.subquery().c.path, sa.literal(uuid4().hex)),
+            )
+        )
+
     def changed(self, c: Connection, table: sa.Table, *names: str) -> None:
         if table is files and names:
-            c.execute(
-                files.update()
-                .where(self.scoped, files.c.path.in_(names))
-                .values(
-                    generation=uuid4().hex,
+            token = uuid4().hex
+            present = set(
+                c.scalars(
+                    files.update()
+                    .where(self.scoped, files.c.path.in_(names))
+                    .values(generation=token)
+                    .returning(files.c.path)
                 )
             )
+            c.execute(
+                vacancies.delete().where(
+                    vacancies.c.space == self.space, vacancies.c.path.in_(names)
+                )
+            )
+            missing = set(names) - present
+            if missing:
+                c.execute(
+                    vacancies.insert(),
+                    [dict(space=self.space, path=name, generation=token) for name in missing],
+                )
         if self.recovery:
             self.recovery.mark(c, table, names)
 
     def generation(self, c: Connection, path: str) -> str:
-        value = c.scalar(sa.select(files.c.generation).where(self.scoped, files.c.path == path))
-        return value or ""
+        row = c.execute(
+            sa.select(files.c.generation).where(self.scoped, files.c.path == path)
+        ).first()
+        if row is not None:
+            return row[0] or ""
+        return (
+            c.scalar(
+                sa.select(vacancies.c.generation).where(
+                    vacancies.c.space == self.space, vacancies.c.path == path
+                )
+            )
+            or ""
+        )
 
     def write_token(self, c: Connection, rec: Record) -> str:
         revision = rec.revision()
@@ -394,7 +459,7 @@ class Catalog:
 
     def usage(self, c: Connection, delta: int) -> None:
         reserved = (
-            sa.select(sa.func.coalesce(sa.func.sum(v2.transfers.c.size), 0))
+            sa.select(sa.func.coalesce(sa.func.sum(v2.reservation_bytes), 0))
             .where(v2.transfers.c.space == self.space, v2.transfers.c.state == "open")
             .scalar_subquery()
         )

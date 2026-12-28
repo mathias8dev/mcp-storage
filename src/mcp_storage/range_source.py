@@ -1,7 +1,7 @@
 """Host-resolved, versioned upload sources that never require a local spool."""
 
 import io
-from collections.abc import Buffer
+from collections.abc import Buffer, Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Protocol
@@ -34,10 +34,13 @@ class RangeAccess(Protocol):
 
 
 class _RangeStream(io.RawIOBase):
-    def __init__(self, access: RangeAccess, size: int, end: int):
+    def __init__(
+        self, access: RangeAccess, size: int, end: int, report: Callable[[int], None] | None
+    ):
         super().__init__()
         self.access, self.size, self.end = access, size, end
         self.position = 0
+        self.report = report
         self.context: AbstractContextManager[Reader] | None = None
         self.reader: Reader | None = None
 
@@ -87,14 +90,25 @@ class _RangeStream(io.RawIOBase):
         if not data or len(data) > length:
             raise IntegrityError("Invalid upload source range")
         view[: len(data)] = data
+        if self.report:
+            self.report(len(data))
         self.position += len(data)
         return len(data)
 
 
 class RangeCursor(io.BufferedReader):
-    def __init__(self, access: RangeAccess, size: int, end: int | None = None):
+    def __init__(
+        self,
+        access: RangeAccess,
+        size: int,
+        end: int | None = None,
+        report: Callable[[int], None] | None = None,
+    ):
+        self.report = report
         self.access, self.size = access, size
-        super().__init__(_RangeStream(access, size, size if end is None else end), 64 * 1024)
+        super().__init__(
+            _RangeStream(access, size, size if end is None else end, report), 64 * 1024
+        )
 
     def fork(self, offset: int, length: int) -> "RangeCursor":
-        return RangeCursor(self.access, self.size, offset + length)
+        return RangeCursor(self.access, self.size, offset + length, self.report)

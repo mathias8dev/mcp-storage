@@ -20,7 +20,7 @@ from .model import Codec, Compression, Conflict, IntegrityError, Invalid, Permis
 from .payload import Block, consume, encrypted_index, store_index
 from .payload import encode as encode_payload
 from .recovery import KINDS, Kind, Recovery, Reference
-from .schema import blocks, references
+from .schema import blocks, cloud_indexes, references
 from .staging import prepare
 
 if TYPE_CHECKING:
@@ -272,11 +272,21 @@ class Auditor:
                 )
             finally:
                 rows.close()
+            if (
+                mismatch
+                and expected is not None
+                and c.scalar(sa.select(cloud_indexes.c.lazy).where(r._index_scope(rec.key)))
+            ):
+                # Cold catalogues deliberately defer the local index until the first range read.
+                mismatch = bool(c.scalar(sa.select(sa.exists().where(scope))))
         damaged = expected is not None and not r.index_is_intact(rec, expected)
         if (mismatch or damaged) and repair:
             with r.db.locked() as c:
                 self._stable(r, c, marker)
                 if mismatch:
+                    c.execute(
+                        cloud_indexes.update().where(r._index_scope(rec.key)).values(lazy=False)
+                    )
                     c.execute(blocks.delete().where(scope))
                     spool.seek(0)
                     index = (Block(*json.loads(line)) for line in spool)

@@ -25,6 +25,29 @@ from .payload import INLINE_LIMIT, MAX_RANGE
 
 _ACTIONS = frozenset(
     [
+        "watch_folder",
+        "list_watches",
+        "pause_watch",
+        "resume_watch",
+        "update_watch",
+        "unwatch",
+        "scan_watch",
+        "list_jobs",
+        "job_status",
+        "retry_job",
+        "cancel_job",
+        "stats",
+        "health",
+        "transfer_diagnostics",
+        "get_quota",
+        "set_quota",
+        "backup_status",
+        "set_metadata",
+        "verify_integrity",
+        "hydrate_file",
+        "evict_file",
+        "offload_file",
+        "compress_file",
         "list_files",
         "file_info",
         "download_file",
@@ -85,6 +108,8 @@ class FileCopy:
     destination: str
     submit_tool: str
     status_tool: str
+    restore_tool: str | None = None
+    release_tool: str | None = None
 
 
 def _catalog_actions(names: set[str], prefix: str, direct_upload: bool) -> list[str]:
@@ -244,6 +269,14 @@ def register_file_manager(
                     "destination": copy.destination,
                     "submit_tool": copy.submit_tool,
                     "status_tool": copy.status_tool,
+                    **({"restore_tool": copy.restore_tool} if copy.restore_tool in tools else {}),
+                    **({"release_tool": copy.release_tool} if copy.release_tool in tools else {}),
+                    **(
+                        {"options": True}
+                        if {"policy", "mode", "destination"}
+                        <= tools[copy.submit_tool].get("properties", {}).keys()
+                        else {}
+                    ),
                 }
                 for copy in configured_copies
                 if {copy.source, copy.destination} <= available

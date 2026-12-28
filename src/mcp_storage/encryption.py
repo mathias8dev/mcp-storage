@@ -8,6 +8,7 @@ import os
 import struct
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 import opendal
@@ -145,6 +146,29 @@ class LocalKeyProvider:
 class EncryptionPolicy:
     key_provider: KeyProvider = field(repr=False)
     wrapping_key: str
+
+    @classmethod
+    def from_env(
+        cls, prefix: str = "MCP_STORAGE_", *, env: Mapping[str, str] | None = None
+    ) -> "EncryptionPolicy | None":
+        """Load a versioned keyring supplied by a trusted host or mounted secret."""
+        source = os.environ if env is None else env
+        raw = source.get(prefix + "KEYRING", "")
+        filename = source.get(prefix + "KEYRING_FILE", "")
+        if not raw and not filename:
+            return None
+        if raw and filename:
+            raise Invalid("Configure only one keyring source")
+        try:
+            data = json.loads(Path(filename).read_text() if filename else raw)
+            keys = {
+                name: base64.b64decode(value, validate=True) for name, value in data["keys"].items()
+            }
+            if data["active"] not in keys:
+                raise ValueError
+            return cls(LocalKeyProvider(keys), data["active"])
+        except (TypeError, AttributeError, ValueError, KeyError, OSError):
+            raise Invalid("Invalid or unavailable storage keyring") from None
 
     def __post_init__(self) -> None:
         if not isinstance(self.wrapping_key, str) or not 1 <= len(self.wrapping_key) <= 512:

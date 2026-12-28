@@ -15,7 +15,7 @@ from .adaptive import Diagnostics
 from .audit import AuditItem, Auditor, AuditPage
 from .catalog import blobs, files, garbage
 from .model import Conflict, Invalid, Permission, logical, page_size
-from .schema import history, policy, shares, transfers
+from .schema import history, policy, reservation_bytes, shares, transfers
 
 if TYPE_CHECKING:
     from .storage import Storage
@@ -71,7 +71,7 @@ class Administration:
         current = c.execute(sa.select(policy).where(policy.c.space == self.space)).one()
         reserved = (
             c.scalar(
-                sa.select(sa.func.sum(transfers.c.size)).where(
+                sa.select(sa.func.sum(reservation_bytes)).where(
                     transfers.c.space == self.space, transfers.c.state == "open"
                 )
             )
@@ -101,6 +101,8 @@ class Administration:
             ):
                 raise Conflict("Quota would exclude already retained or reserved data")
             c.execute(policy.update().where(policy.c.space == self.space).values(quota=limit_bytes))
+            if self.db.recovery:
+                self.db.recovery.publish_quota(limit_bytes)
             return self._quota(c)
 
     def stats(self) -> Stats:

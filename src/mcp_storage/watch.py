@@ -1,23 +1,26 @@
 """Host-owned recurring discovery. No daemon or paths exposed by the MCP adapter."""
 
 import fnmatch
+import hashlib
 import json
 import logging
 import os
 import stat
 import time
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
-from threading import Event
-from typing import TYPE_CHECKING, Any
+from threading import Event, Lock
+from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
 
 import sqlalchemy as sa
 
 from .adaptive import Interrupted, control
 from .catalog import Record
+from .cloud_tree import MAX_RECORD, checked_hex, decode, encode
 from .jobs import Direction, Job, JobState
 from .model import (
     Compression,
@@ -29,6 +32,7 @@ from .model import (
     logical,
     page_size,
 )
+from .range_source import RangeAccess, RangeSource
 from .schema import folders
 from .staging import identity
 from .work_queue import WorkDB, WorkRow, work_clock
@@ -46,11 +50,66 @@ def _matches(relative: str, patterns: list[str]) -> bool:
     return False
 
 
+def _excluded(relative: str, patterns: list[str]) -> bool:
+    if not patterns:
+        return False
+    if _matches(relative, patterns):
+        return True
+    parent = relative.rpartition("/")[0]
+    while parent:
+        if _matches(parent, patterns) or _matches(parent + "/", patterns):
+            return True
+        parent = parent.rpartition("/")[0]
+    return False
+
+
 def _folder_id(path: Path) -> str:
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or path.resolve(strict=True) != path:
         raise Conflict("Watch root changed")
     return json.dumps([info.st_dev, info.st_ino])
+
+
+@dataclass(frozen=True)
+class WatchEntry:
+    name: str
+    directory: bool
+    revision: str = ""
+    size: int = 0
+
+
+@dataclass(frozen=True)
+class WatchPage:
+    entries: list[WatchEntry]
+    next_position: int | None
+
+
+class WatchSource(Protocol):
+    """Trusted adapter for a host-selected logical tree. Never accepts host paths."""
+
+    def identify(self, root: str) -> str: ...
+    def page(
+        self, root: str, identity: str, folder: str, position: int, limit: int
+    ) -> WatchPage: ...
+    def exists(self, root: str, identity: str, relative: str) -> bool: ...
+    def access(self, source: RangeSource) -> RangeAccess: ...
+    def release(self, source: RangeSource, sha256: str) -> None: ...
+
+
+def _policy(opts: dict[str, Any]) -> UploadPolicy:
+    return UploadPolicy(
+        opts.get("policy", "versioned" if opts.get("versioning") else "latest_only")
+    )
+
+
+def _options(raw: str) -> dict[str, Any]:
+    """Normalize 0.7 registrations before comparing or updating them."""
+    opts: dict[str, Any] = json.loads(raw)
+    opts["policy"] = _policy(opts)
+    opts.pop("versioning", None)
+    opts.setdefault("provider", None)
+    opts.setdefault("paused", False)
+    return opts
 
 
 @dataclass(frozen=True)
@@ -60,11 +119,143 @@ class WatchStatus:
     generation: int
     next_at: float
     error: str | None
+    source: str | None
+    provider: str | None
+    destination: str
+    policy: UploadPolicy
+    interval_seconds: int
+    delete_remote: bool
+    release_local: bool
+    exclude: list[str]
+    paused: bool
+    checked_at: float
+    counts: dict[str, int]
+    issues: int
 
 
 class Backups:
     def __init__(self, store: "Storage"):
         self.s = store
+        self.sources: dict[str, WatchSource] = {}
+        self._directories: dict[str, Path] = {}
+        self._readers: dict[Path, tuple[int, ExitStack, Iterator[os.DirEntry[str]]]] = {}
+        self._lock = Lock()
+
+    def close(self) -> None:
+        with self._lock:
+            for _, stack, _ in self._readers.values():
+                stack.close()
+            self._readers.clear()
+
+    @property
+    def providers(self) -> set[str]:
+        return set(self.sources) | set(self._directories)
+
+    def register_directory(self, provider: str, root: Path) -> None:
+        """Authorize a logical MCP root without exposing its host path."""
+        if not provider or provider in self.providers:
+            raise Invalid("Choose a unique watch provider")
+        resolved = self._local_root(root)
+        self._directories[provider] = resolved
+        try:
+            self._restore_watches(provider)
+        except Exception:
+            del self._directories[provider]
+            raise
+
+    def _mounted(self, provider: str, relative: str) -> Path:
+        root = self._directories.get(provider)
+        if root is None:
+            raise Conflict("Watch directory is not registered")
+        return root / logical(relative, root=True)
+
+    def register_source(self, provider: str, source: WatchSource) -> None:
+        if not provider or provider in self.providers:
+            raise Invalid("Choose a unique watch provider")
+        self.s.jobs.register_range_source(provider, source.access)
+        self._restore_watches(provider)
+        self.sources[provider] = source
+
+    @staticmethod
+    def _prefix(provider: str) -> str:
+        return "_mcs/operations/v1/watches/" + hashlib.sha256(provider.encode()).hexdigest() + "/"
+
+    def _publish_watch(self, row: WorkRow, *, remove: bool = False) -> None:
+        recovery = self.s._db.recovery
+        opts = json.loads(row["options"])
+        provider = opts.get("provider") or opts.get("mount")
+        if not recovery or not provider:
+            return
+        key = self._prefix(provider) + checked_hex(row["id"], 32)
+        if remove:
+            recovery.tree.op.delete(key)
+            return
+        raw = encode(
+            dict(
+                namespace=self.s._space,
+                source=opts["relative"] if opts.get("mount") else row["source"],
+                destination=row["destination"],
+                options=opts,
+                id=row["id"],
+            )
+        )
+        if len(raw) > MAX_RECORD:
+            raise Invalid("Watch configuration exceeds recovery record size")
+        recovery.tree.write_record(key, raw)
+
+    def _restore_watches(self, provider: str) -> None:
+        recovery = self.s._db.recovery
+        if not recovery:
+            return
+        self.s._require(Permission.DELETE)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute(
+                "SELECT 1 FROM recovered_sources WHERE provider=?", (provider,)
+            ).fetchone():
+                return
+            prefix = self._prefix(provider)
+            for entry in recovery.tree.op.list(prefix, recursive=True):
+                if entry.path.endswith("/"):
+                    continue
+                raw = decode(recovery.tree.read(entry.path))
+                key = checked_hex(raw["id"], 32)
+                source = logical(raw["source"], root=True)
+                destination = logical(raw["destination"])
+                opts = raw["options"]
+                if (
+                    prefix + key != entry.path
+                    or raw["namespace"] != self.s._space
+                    or (opts.get("provider") or opts.get("mount")) != provider
+                    or bool(opts.get("mount")) != (provider in self._directories)
+                    or (
+                        opts.get("mount")
+                        and (opts.get("provider") or opts.get("relative") != source)
+                    )
+                ):
+                    raise Conflict("Mismatched recovered watch")
+                if opts.get("mount"):
+                    source = str(self._mounted(provider, source))
+                self._validate(opts)
+                _policy(opts)
+                # Rebind only on explicit resume. Never trust a previous VM's inode
+                # or silently replay a destructive policy after losing local state.
+                opts["paused"] = True
+                self._overlap(db, source, destination, opts, "", key)
+                db.execute(
+                    """INSERT INTO watches(id,source,root_id,destination,options)
+                          VALUES(?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
+                    (key, source, "", destination, json.dumps(opts)),
+                )
+            db.execute("INSERT INTO recovered_sources(provider) VALUES(?)", (provider,))
+
+    def _provider(self, opts: dict[str, Any]) -> WatchSource | None:
+        name = opts.get("provider")
+        if not name:
+            return None
+        if name not in self.sources:
+            raise Conflict("Watch provider is not registered")
+        return self.sources[name]
 
     @contextmanager
     def _db(self) -> Iterator[WorkDB]:
@@ -72,94 +263,308 @@ class Backups:
         with self.s.jobs._db() as db:
             yield db
 
-    def watch(
-        self,
-        source: Path,
-        destination: str,
-        *,
-        versioning: bool = True,
-        interval_seconds: int = 300,
-        delete_remote: bool = False,
-        release_local: bool = False,
-        exclude: Sequence[str] = (),
-    ) -> str:
-        self.s._require(Permission.MANAGE, Permission.READ, Permission.WRITE, Permission.DELETE)
-        logical(destination)
+    def _validate(self, opts: dict[str, Any]) -> None:
         if (
-            any(type(x) is not bool for x in (versioning, delete_remote, release_local))
-            or type(interval_seconds) is not int
-            or interval_seconds < 1
+            any(type(opts[k]) is not bool for k in ("delete_remote", "release_local"))
+            or type(opts["interval"]) is not int
+            or opts["interval"] < 1
         ):
             raise Invalid("Invalid watch policy")
+        exclude = opts["exclude"]
         if isinstance(exclude, str) or not all(isinstance(p, str) and p for p in exclude):
             raise Invalid("Expected exclusion patterns")
-        if release_local and (delete_remote or not self.s._db.recovery):
+        if opts["release_local"] and (opts["delete_remote"] or not self.s._db.recovery):
             raise Invalid("Source release needs cloud recovery and independent remote retention")
+
+    @staticmethod
+    def _overlap(
+        db: WorkDB,
+        source: str,
+        destination: str,
+        opts: dict[str, Any],
+        root_id: str,
+        watch: str | None = None,
+    ) -> str | None:
+        for row in db.execute("SELECT * FROM watches"):
+            if row["id"] == watch:
+                continue
+            prior, old = row["destination"], _options(row["options"])
+            if (prior, row["source"], old, row["root_id"]) == (destination, source, opts, root_id):
+                return str(row["id"])
+            if (
+                prior == destination
+                or destination.startswith(prior + "/")
+                or prior.startswith(destination + "/")
+            ):
+                raise Conflict("Overlapping backup destinations")
+            if opts.get("provider") == old.get("provider") and (
+                opts["release_local"] or old["release_local"]
+            ):
+                other = Path(row["source"])
+                if Path(source).is_relative_to(other) or other.is_relative_to(Path(source)):
+                    raise Conflict("Cannot release a source shared with another watch")
+        return None
+
+    def _local_root(self, source: Path) -> Path:
         if source.is_symlink():
             raise Invalid("Choose a real source directory")
         source = source.resolve(strict=True)
         if source.is_relative_to(self.s._root) or self.s._root.is_relative_to(source):
             raise Invalid("The watched folder and storage root must be separate")
-        root_id = _folder_id(source)
-        options = json.dumps(
-            dict(
-                versioning=versioning,
-                interval=interval_seconds,
-                delete_remote=delete_remote,
-                release_local=release_local,
-                exclude=list(exclude),
+        _folder_id(source)
+        return source
+
+    def watch(
+        self,
+        source: Path,
+        destination: str,
+        *,
+        versioning: bool | None = None,
+        policy: UploadPolicy | None = None,
+        interval_seconds: int = 300,
+        delete_remote: bool = False,
+        release_local: bool = False,
+        exclude: Sequence[str] = (),
+    ) -> str:
+        """Register a trusted local directory. Only host code has this capability."""
+        self.s._require(Permission.MANAGE, Permission.READ, Permission.WRITE, Permission.DELETE)
+        if versioning is not None and (type(versioning) is not bool or policy is not None):
+            raise Invalid("Choose either versioning or policy")
+        source = self._local_root(source)
+        selected = policy or (
+            UploadPolicy.VERSIONED if versioning is not False else UploadPolicy.LATEST_ONLY
+        )
+        return self._register(
+            str(source),
+            destination,
+            None,
+            _folder_id(source),
+            selected,
+            interval_seconds,
+            delete_remote,
+            release_local,
+            exclude,
+        )
+
+    def watch_folder(
+        self,
+        source: str,
+        destination: str,
+        *,
+        provider: str | None = None,
+        policy: UploadPolicy = UploadPolicy.VERSIONED,
+        interval_seconds: int = 300,
+        delete_remote: bool = False,
+        release_local: bool = False,
+        exclude: list[str] | None = None,
+    ) -> WatchStatus:
+        """Watch a logical folder. Empty source selects the registered root. Deletions default to off."""
+        self.s._require(Permission.MANAGE, Permission.READ, Permission.WRITE, Permission.DELETE)
+        logical(source, root=True)
+        if provider is None and len(self.providers) == 1:
+            provider = next(iter(self.providers))
+        if provider is not None and provider in self._directories:
+            directory = self._mounted(provider, source)
+            return self.status(
+                self._register(
+                    str(directory),
+                    destination,
+                    None,
+                    _folder_id(directory),
+                    policy,
+                    interval_seconds,
+                    delete_remote,
+                    release_local,
+                    exclude or (),
+                    mount=provider,
+                    relative=source,
+                )
+            )
+        if provider is None or provider not in self.sources:
+            raise Invalid("Select a registered source provider")
+        ident = self.sources[provider].identify(source)
+        return self.status(
+            self._register(
+                source,
+                destination,
+                provider,
+                ident,
+                policy,
+                interval_seconds,
+                delete_remote,
+                release_local,
+                exclude or (),
             )
         )
+
+    def _register(
+        self,
+        source: str,
+        destination: str,
+        provider: str | None,
+        root_id: str,
+        policy: UploadPolicy,
+        interval: int,
+        delete: bool,
+        release: bool,
+        exclude: Sequence[str],
+        *,
+        mount: str | None = None,
+        relative: str = "",
+    ) -> str:
+        logical(destination)
+        opts = dict(
+            provider=provider,
+            policy=UploadPolicy(policy),
+            interval=interval,
+            delete_remote=delete,
+            release_local=release,
+            exclude=exclude,
+            paused=False,
+        )
+        if mount:
+            opts.update(mount=mount, relative=relative)
+        self._validate(opts)
+        opts["exclude"] = list(exclude)
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            for row in db.execute("SELECT * FROM watches"):
-                prior = row["destination"]
-                if (prior, row["source"], row["options"], row["root_id"]) == (
-                    destination,
-                    str(source),
-                    options,
-                    root_id,
-                ):
-                    return str(row["id"])
-                if (
-                    prior == destination
-                    or destination.startswith(prior + "/")
-                    or prior.startswith(destination + "/")
-                ):
-                    raise Conflict("Overlapping backup destinations")
-                if release_local or json.loads(row["options"])["release_local"]:
-                    other = Path(row["source"])
-                    if source.is_relative_to(other) or other.is_relative_to(source):
-                        raise Conflict("Cannot release a source shared with another watch")
+            prior = self._overlap(db, source, destination, opts, root_id)
+            if prior:
+                return prior
             key = uuid4().hex
             db.execute(
                 "INSERT INTO watches(id,source,root_id,destination,options) VALUES(?,?,?,?,?)",
-                (key, str(source), root_id, destination, options),
+                (key, source, root_id, destination, json.dumps(opts)),
             )
+            self._publish_watch(self._get(db, key))
             return key
+
+    def list_watches(self, *, after: str = "", limit: int = 100) -> list[WatchStatus]:
+        """Page through watches by ID. Physical host paths stay private."""
+        with self._db() as db:
+            return [
+                self._status(db, row)
+                for row in db.execute(
+                    "SELECT * FROM watches WHERE id>? ORDER BY id LIMIT ?",
+                    (after, page_size(limit)),
+                )
+            ]
 
     def status(self, watch: str) -> WatchStatus:
         with self._db() as db:
-            row = db.execute("SELECT * FROM watches WHERE id=?", (watch,)).fetchone()
-            if not row:
-                raise Missing("No such watch")
-            failed = db.execute(
-                """SELECT j.error FROM links l JOIN jobs j ON j.id=l.job
-                   WHERE l.watch=? AND j.state='failed' ORDER BY l.relative LIMIT 1""",
-                (watch,),
-            ).fetchone()
-            return WatchStatus(
-                watch,
-                bool(row["scanning"]),
-                row["pass"],
-                row["next_at"],
-                row["error"] or (failed[0] if failed else None),
+            return self._status(db, self._get(db, watch))
+
+    @staticmethod
+    def _get(db: WorkDB, watch: str) -> WorkRow:
+        row = db.execute("SELECT * FROM watches WHERE id=?", (watch,)).fetchone()
+        if not row:
+            raise Missing("No such watch")
+        return row
+
+    @staticmethod
+    def _status(db: WorkDB, row: WorkRow) -> WatchStatus:
+        opts = json.loads(row["options"])
+        counts = {}
+        error = row["error"]
+        for state, count, reason in db.execute(
+            """SELECT j.state,count(*),min(j.error) FROM links l JOIN jobs j ON j.id=l.job
+               WHERE l.watch=? GROUP BY j.state ORDER BY j.state""",
+            (row["id"],),
+        ):
+            counts[state] = count
+            if state in ("failed", "cancelled", "waiting"):
+                error = error or reason or state.capitalize()
+        issues = db.execute(
+            "SELECT count(*) FROM scan_issues WHERE watch=?", (row["id"],)
+        ).fetchone()
+        assert issues
+        return WatchStatus(
+            row["id"],
+            bool(row["scanning"]),
+            row["pass"],
+            row["next_at"],
+            error or ("Conflict" if issues[0] else None),
+            row["source"] if opts.get("provider") else opts.get("relative"),
+            opts.get("provider") or opts.get("mount"),
+            row["destination"],
+            _policy(opts),
+            opts["interval"],
+            opts["delete_remote"],
+            opts["release_local"],
+            opts["exclude"],
+            opts.get("paused", False),
+            row["checked_at"],
+            counts,
+            issues[0],
+        )
+
+    def update(
+        self,
+        watch: str,
+        *,
+        policy: UploadPolicy | None = None,
+        interval_seconds: int | None = None,
+        delete_remote: bool | None = None,
+        release_local: bool | None = None,
+        exclude: list[str] | None = None,
+    ) -> WatchStatus:
+        """Change future discovery and retention. Existing queued jobs keep their policy."""
+        return self._configure(
+            watch,
+            policy=policy,
+            interval=interval_seconds,
+            delete_remote=delete_remote,
+            release_local=release_local,
+            exclude=exclude,
+        )
+
+    def pause(self, watch: str) -> WatchStatus:
+        """Suspend discovery and local cleanup. Already queued uploads remain independent."""
+        return self._configure(watch, paused=True)
+
+    def resume(self, watch: str) -> WatchStatus:
+        """Resume discovery immediately, preserving previously verified links."""
+        return self._configure(watch, paused=False)
+
+    def _configure(self, watch: str, **changes: Any) -> WatchStatus:
+        self.s._require(Permission.DELETE)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = self._get(db, watch)
+            opts = _options(row["options"])
+            opts.update({k: v for k, v in changes.items() if v is not None})
+            opts["policy"] = _policy(opts)
+            self._validate(opts)
+            self._overlap(db, row["source"], row["destination"], opts, row["root_id"], watch)
+            if not row["root_id"] and not opts.get("paused"):
+                provider = self._provider(opts)
+                if provider is not None:
+                    identity = provider.identify(row["source"])
+                elif opts.get("mount"):
+                    identity = _folder_id(self._mounted(opts["mount"], opts["relative"]))
+                else:
+                    raise Conflict("Missing watch provider")
+                db.execute(
+                    "UPDATE watches SET root_id=? WHERE id=?",
+                    (identity, watch),
+                )
+            db.execute(
+                "UPDATE watches SET options=?,next_at=0,scanning=0,error=NULL WHERE id=?",
+                (json.dumps(opts), watch),
             )
+            db.execute("DELETE FROM scan_dirs WHERE watch=?", (watch,))
+            db.execute("DELETE FROM scan_entries WHERE watch=?", (watch,))
+            db.execute("DELETE FROM scan_issues WHERE watch=?", (watch,))
+            self._publish_watch(self._get(db, watch))
+        return self.status(watch)
 
     def unwatch(self, watch: str) -> None:
         """Stop discovery and cleanup. Already queued uploads remain ordinary jobs."""
         self.s._require(Permission.DELETE)
         with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._publish_watch(self._get(db, watch), remove=True)
+            db.execute("DELETE FROM scan_issues WHERE watch=?", (watch,))
             db.execute("DELETE FROM watches WHERE id=?", (watch,))
             db.execute("DELETE FROM scan_dirs WHERE watch=?", (watch,))
             db.execute("DELETE FROM scan_entries WHERE watch=?", (watch,))
@@ -199,11 +604,11 @@ class Backups:
         db: WorkDB,
         w: WorkRow,
         relative: str,
-        info: os.stat_result,
-        versioning: bool,
+        entry: WatchEntry,
+        opts: dict[str, Any],
     ) -> None:
         path = logical(w["destination"] + "/" + relative)
-        stamp = json.dumps(identity(info))
+        stamp = entry.revision
         link = db.execute(
             """SELECT l.previous,j.* FROM links l JOIN jobs j ON j.id=l.job
                            WHERE l.watch=? AND l.relative=?""",
@@ -215,7 +620,12 @@ class Backups:
                 "UPDATE links SET pass=? WHERE watch=? AND relative=?",
                 (w["pass"], w["id"], relative),
             )
-            if link["stamp"] == stamp:
+            changed_policy = (
+                link["state"] == JobState.FAILED
+                and link["policy"] != _policy(opts)
+                and (link["previous"] or link["policy"] == UploadPolicy.CREATE_ONLY)
+            )
+            if link["stamp"] == stamp and link["state"] != JobState.DONE and not changed_policy:
                 return
             if link["state"] == JobState.RUNNING or self._committed(link["id"], link["state"]):
                 # The worker checks source identity again before committing.
@@ -228,33 +638,46 @@ class Backups:
             if link["state"] != JobState.DONE:
                 self.s.jobs._discard(link["id"])
             previous = link["revision"] or link["previous"]
-        policy = UploadPolicy.VERSIONED if versioning else UploadPolicy.LATEST_ONLY
-        baseline = previous
+        policy = _policy(opts)
+        baseline = ""
         with self.s._db.engine.connect() as c:
             generation = self.s._db.generation(c, path)
-            if not previous:
-                # A watch only takes ownership after verifying identical bytes.
-                try:
-                    current = self.s._db.lookup(c, path)
-                except Missing:
-                    pass
-                else:
-                    baseline = current.revision()
+            try:
+                current = self.s._db.lookup(c, path)
+            except Missing:
+                previous = ""
+            else:
+                baseline = current.revision()
+                if previous:
+                    if not current.matches_link(previous):
+                        self._issue(db, w["id"], relative)
+                        return
+                    if link and link["stamp"] == stamp and link["state"] == JobState.DONE:
+                        return
+                elif policy != UploadPolicy.CREATE_ONLY:
+                    # An unowned destination may only be adopted with identical bytes.
                     policy = UploadPolicy.SKIP_UNCHANGED
+        provider = opts.get("provider")
+        local = (
+            "/".join(filter(None, (w["source"], relative)))
+            if provider
+            else str(Path(w["source"]) / relative)
+        )
         ident = uuid4().hex
         self.s.jobs._insert(
             db,
             ident,
             path,
-            Path(w["source"]) / relative,
+            local,
             Direction.UPLOAD,
-            info.st_size,
+            entry.size,
             stamp,
             None,
-            Compression.AUTO,
+            Compression.NONE if provider else Compression.AUTO,
             policy,
             baseline,
             generation,
+            provider=provider,
         )
         if link:
             db.execute(
@@ -269,20 +692,19 @@ class Backups:
         )
 
     def _missing(self, db: WorkDB, w: WorkRow, limit: int, trash: bool) -> bool:
+        patterns = json.loads(w["options"])["exclude"]
         rows = db.execute(
-            """SELECT l.relative,l.previous,j.* FROM links l JOIN jobs j ON j.id=l.job
+            """SELECT l.relative,l.previous,l.released,j.* FROM links l JOIN jobs j ON j.id=l.job
                           WHERE l.watch=? AND l.pass<? LIMIT ?""",
             (w["id"], w["pass"], limit + 1),
         ).fetchall()
         for row in rows[:limit]:
-            src = Path(row["local"])
-            if src.parent.resolve() != src.parent:
-                raise Conflict("Source directory redirected")
-            try:
-                src.lstat()
-            except FileNotFoundError:
-                pass
-            else:
+            # Released originals and exclusions are not user deletion signals.
+            if (
+                row["released"]
+                or _excluded(row["relative"], patterns)
+                or self._exists(w, row["relative"])
+            ):
                 # Includes new symlinks, unsupported types and newly excluded entries.
                 db.execute("UPDATE links SET pass=? WHERE job=?", (w["pass"], row["id"]))
                 continue
@@ -304,9 +726,10 @@ class Backups:
                     except Missing:
                         pass
                     else:
-                        if rec.revision() != revision:
+                        if not rec.matches_link(revision):
                             raise Conflict("Remote source link no longer matches")
-                        if _folder_id(Path(w["source"])) != w["root_id"] or os.path.lexists(src):
+                        self._check_root(w)
+                        if self._exists(w, row["relative"]):
                             raise Conflict("Source changed during trash reconciliation")
                         self.s.versions._trash(c, rec)
             if trash or not revision:
@@ -318,136 +741,196 @@ class Backups:
                 db.execute("UPDATE links SET pass=? WHERE job=?", (w["pass"], row["id"]))
         return len(rows) <= limit
 
+    def _check_root(self, w: WorkRow) -> None:
+        opts = json.loads(w["options"])
+        if opts.get("mount") and self._mounted(opts["mount"], opts["relative"]) != Path(
+            w["source"]
+        ):
+            raise Conflict("Watch directory binding changed")
+        provider = self._provider(opts)
+        current = provider.identify(w["source"]) if provider else _folder_id(Path(w["source"]))
+        if current != w["root_id"]:
+            raise Conflict("Watch root replaced")
+
+    def _exists(self, w: WorkRow, relative: str) -> bool:
+        provider = self._provider(json.loads(w["options"]))
+        if provider:
+            return provider.exists(w["source"], w["root_id"], relative)
+        src = Path(w["source"]) / relative
+        if src.parent.resolve() != src.parent:
+            raise Conflict("Source directory redirected")
+        try:
+            src.lstat()
+        except FileNotFoundError:
+            return False
+        return True
+
+    @staticmethod
+    def _issue(db: WorkDB, watch: str, relative: str) -> None:
+        db.execute("INSERT INTO scan_issues VALUES (?,?) ON CONFLICT DO NOTHING", (watch, relative))
+
+    def _local_page(self, path: Path, position: int, limit: int) -> WatchPage:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return WatchPage([], None)
+        if not stat.S_ISDIR(info.st_mode) or path.resolve() != path:
+            raise Conflict("Source directory redirected")
+        # Save only a cursor, never materialize an entire directory in a write transaction.
+        # On restart replay the directory stream to the last committed offset.
+        with self._lock:
+            reader = self._readers.pop(path, None)
+            if reader is not None and reader[0] != position:
+                reader[1].close()
+                reader = None
+            stack = ExitStack()
+            try:
+                entries: Iterator[os.DirEntry[str]]
+                if reader is None:
+                    entries = stack.enter_context(os.scandir(path))
+                    for _ in islice(entries, position):
+                        control.get().check()
+                else:
+                    _, stack, entries = reader
+                names = [e.name for e in islice(entries, limit)]
+                next_position = position + limit if len(names) == limit else None
+                if next_position is not None:
+                    if len(self._readers) >= 64:
+                        self._readers.pop(next(iter(self._readers)))[1].close()
+                    self._readers[path] = (next_position, stack.pop_all(), entries)
+            finally:
+                stack.close()
+        result = []
+        for name in names:
+            try:
+                info = (path / name).lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                result.append(WatchEntry(name, True))
+            elif stat.S_ISREG(info.st_mode):
+                result.append(WatchEntry(name, False, json.dumps(identity(info)), info.st_size))
+        return WatchPage(result, next_position)
+
     def scan(self, watch: str, *, limit: int = 100, force: bool = False) -> bool:
-        """Advance discovery one page. True means finished or not yet due."""
+        """Discover one page under the saved policy. True means finished, paused or not due."""
         self.s._require(Permission.DELETE)
-        page_size(limit)
+        remaining = page_size(limit)
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            w = db.execute("SELECT * FROM watches WHERE id=?", (watch,)).fetchone()
-            if not w:
-                raise Missing("No such watch")
+            w = self._get(db, watch)
+            opts = json.loads(w["options"])
+            if opts.get("paused"):
+                return True
             if not w["scanning"]:
                 if not force and w["next_at"] > work_clock(db, time.time):
                     return True
                 db.execute("UPDATE watches SET scanning=1,pass=pass+1 WHERE id=?", (watch,))
+                db.execute("DELETE FROM scan_issues WHERE watch=?", (watch,))
                 db.execute("INSERT INTO scan_dirs(watch,relative) VALUES(?, '')", (watch,))
-                w = db.execute("SELECT * FROM watches WHERE id=?", (watch,)).fetchone()
-                assert w is not None
-            root = Path(w["source"])
-            opts = json.loads(w["options"])
-            if _folder_id(root) != w["root_id"]:
-                raise Conflict("Watch root replaced")
-            remaining = limit
-            while remaining:
-                control.get().check()
+                w = self._get(db, watch)
+        self._check_root(w)
+        provider = self._provider(opts)
+        while remaining:
+            control.get().check()
+            with self._db() as db:
                 folder = db.execute(
                     "SELECT * FROM scan_dirs WHERE watch=? ORDER BY relative LIMIT 1", (watch,)
                 ).fetchone()
-                if not folder:
-                    done = self._missing(db, w, remaining, opts["delete_remote"])
+            page = None
+            if folder:
+                relative = folder["relative"]
+                position = folder["position"] or 0
+                page = (
+                    provider.page(w["source"], w["root_id"], relative, position, remaining)
+                    if provider
+                    else self._local_page(Path(w["source"]) / relative, position, remaining)
+                )
+                if len(page.entries) > remaining or (
+                    page.next_position is not None and page.next_position <= position
+                ):
+                    raise Invalid("Invalid discovery page")
+                self._check_root(w)
+            with self._db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                current = self._get(db, watch)
+                if not current["scanning"] or current["pass"] != w["pass"]:
+                    return not current["scanning"]
+                if not folder or page is None:
+                    # Never infer deletions from an incomplete or conflicting inventory.
+                    conflict = db.execute(
+                        "SELECT 1 FROM scan_issues WHERE watch=? LIMIT 1", (watch,)
+                    ).fetchone()
+                    done = bool(conflict) or self._missing(db, w, remaining, opts["delete_remote"])
                     if done:
                         db.execute(
-                            "UPDATE watches SET scanning=0,next_at=? WHERE id=?",
+                            "UPDATE watches SET scanning=0,next_at=?,error=NULL WHERE id=?",
                             (work_clock(db, time.time) + opts["interval"], watch),
                         )
                     return done
-                relative = folder["relative"]
-                path = root / relative
-                try:
-                    info = path.lstat()
-                except FileNotFoundError:
-                    info = None
-                if info is None or not stat.S_ISDIR(info.st_mode) or path.resolve() != path:
-                    if not relative:
-                        raise Conflict("Watched root unavailable")
+                claimed = db.execute(
+                    "UPDATE scan_dirs SET position=? WHERE watch=? AND relative=? AND position=?",
+                    (page.next_position or 0, watch, relative, position),
+                )
+                if not claimed.rowcount:
+                    return False
+                collision = False
+                if position == 0:
+                    try:
+                        self._folder(
+                            logical(w["destination"] + ("/" + relative if relative else ""))
+                        )
+                    except Conflict:
+                        collision = True
+                        self._issue(db, watch, relative)
+                if not collision:
+                    for entry in page.entries:
+                        control.get().check()
+                        self._scan_entry(db, w, relative, entry, opts)
+                if collision or page.next_position is None:
                     db.execute(
                         "DELETE FROM scan_dirs WHERE watch=? AND relative=?", (watch, relative)
                     )
-                    db.execute(
-                        "DELETE FROM scan_entries WHERE watch=? AND relative=?", (watch, relative)
-                    )
-                    remaining -= 1
-                    continue
-                if folder["stamp"] != "inventory":
-                    logical_folder = w["destination"] + ("/" + relative if relative else "")
-                    self._folder(logical(logical_folder))
-                    self._inventory(db, watch, relative, path)
-                names = db.execute(
-                    "SELECT name FROM scan_entries WHERE watch=? AND relative=? ORDER BY name LIMIT ?",
-                    (watch, relative, remaining),
-                ).fetchall()
-                if not names:
-                    db.execute(
-                        "DELETE FROM scan_dirs WHERE watch=? AND relative=?", (watch, relative)
-                    )
-                    remaining -= 1
-                    continue
-                for (encoded,) in names:
-                    control.get().check()
-                    self._scan_entry(db, w, root, relative, os.fsdecode(encoded), opts)
-                    db.execute(
-                        "DELETE FROM scan_entries WHERE watch=? AND relative=? AND name=?",
-                        (watch, relative, encoded),
-                    )
-                    remaining -= 1
-            return False
-
-    def _inventory(self, db: WorkDB, watch: str, relative: str, path: Path) -> None:
-        # Keep a disk-backed set of names for this pass. New arrivals are read
-        # on the following pass; revalidate each name before queueing work.
-        db.execute("DELETE FROM scan_entries WHERE watch=? AND relative=?", (watch, relative))
-        with os.scandir(path) as entries:
-
-            def names() -> Iterator[tuple[str, str, bytes]]:
-                for entry in entries:
-                    control.get().check()
-                    yield watch, relative, os.fsencode(entry.name)
-
-            db.executemany("INSERT INTO scan_entries(watch,relative,name) VALUES(?,?,?)", names())
-        db.execute(
-            "UPDATE scan_dirs SET stamp='inventory' WHERE watch=? AND relative=?", (watch, relative)
-        )
+                remaining -= (
+                    remaining if page.next_position is not None else max(1, len(page.entries))
+                )
+        return False
 
     def _scan_entry(
-        self,
-        db: WorkDB,
-        w: WorkRow,
-        root: Path,
-        folder: str,
-        name: str,
-        options: dict[str, Any],
+        self, db: WorkDB, w: WorkRow, folder: str, entry: WatchEntry, options: dict[str, Any]
     ) -> None:
+        name = entry.name
         relative = f"{folder}/{name}" if folder else name
         patterns = options["exclude"]
         if _matches(relative, patterns) or name.startswith(".mcs-release-"):
             return
         try:
+            if "/" in name:
+                raise Invalid("Invalid entry")
             logical(f"{w['destination']}/{relative}")
         except (Invalid, UnicodeError):
+            self._issue(db, w["id"], hashlib.sha256(os.fsencode(relative)).hexdigest())
             logging.getLogger(__name__).warning("watch=%s skipped an invalid path", w["id"])
             return
-        try:
-            info = (root / relative).lstat()
-        except FileNotFoundError:
-            return
-        if stat.S_ISDIR(info.st_mode) and not _matches(relative + "/", patterns):
-            db.execute(
-                "INSERT INTO scan_dirs(watch,relative) VALUES(?,?) ON CONFLICT DO NOTHING",
-                (w["id"], relative),
-            )
-        elif stat.S_ISREG(info.st_mode):
-            self._discover(db, w, relative, info, bool(options["versioning"]))
+        if entry.directory:
+            if not _matches(relative + "/", patterns):
+                db.execute(
+                    "INSERT INTO scan_dirs(watch,relative) VALUES(?,?) ON CONFLICT DO NOTHING",
+                    (w["id"], relative),
+                )
+        elif entry.revision and entry.size >= 0:
+            self._discover(db, w, relative, entry, options)
 
     def _release(self, watch: str, limit: int) -> None:
         with self._db() as db:
             w = db.execute("SELECT * FROM watches WHERE id=?", (watch,)).fetchone()
             if not w or not json.loads(w["options"])["release_local"]:
                 return
-            if _folder_id(Path(w["source"])) != w["root_id"]:
-                raise Conflict("Watch root replaced")
+            if json.loads(w["options"]).get("paused"):
+                return
+            self._check_root(w)
             rows = db.execute(
-                """SELECT j.* FROM links l JOIN jobs j ON j.id=l.job
+                """SELECT j.*,l.relative FROM links l JOIN jobs j ON j.id=l.job
                  LEFT JOIN release_attempts r ON r.watch=l.watch AND r.job=l.job
                  WHERE l.watch=? AND j.state='done' AND l.released=0
                  ORDER BY COALESCE(r.attempted_at,0), l.relative LIMIT ?""",
@@ -455,46 +938,83 @@ class Backups:
             ).fetchall()
         if not rows:
             return
-        marker = self.s.lifecycle._batch_marker()
+        patterns = json.loads(w["options"])["exclude"]
+        marker = None
         failure = None
         for row in rows:
+            if _excluded(row["relative"], patterns):
+                self._defer_release(watch, row["id"])
+                continue
             try:
+                if marker is None:
+                    marker = self.s.lifecycle._batch_marker()
                 self._release_link(watch, row, marker)
             except Interrupted:
                 raise
             except Exception as exc:
                 if failure is None:
                     failure = exc
-                with self._db() as db:
-                    db.execute(
-                        """INSERT INTO release_attempts(watch,job,attempted_at) VALUES(?,?,?)
-                        ON CONFLICT(watch,job) DO UPDATE SET attempted_at=excluded.attempted_at""",
-                        (watch, row["id"], work_clock(db, time.time)),
-                    )
+                self._defer_release(watch, row["id"])
         if failure is not None:
             raise failure
 
+    def _defer_release(self, watch: str, job: str) -> None:
+        with self._db() as db:
+            db.execute(
+                """INSERT INTO release_attempts(watch,job,attempted_at)
+                   SELECT watch,job,? FROM links WHERE watch=? AND job=?
+                   ON CONFLICT(watch,job) DO UPDATE SET attempted_at=excluded.attempted_at""",
+                (work_clock(db, time.time), watch, job),
+            )
+
+    def _check_release_link(self, watch: str, job: str) -> None:
+        with self._db() as db:
+            opts = json.loads(self._get(db, watch)["options"])
+            row = db.execute(
+                "SELECT relative FROM links WHERE watch=? AND job=? AND released=0",
+                (watch, job),
+            ).fetchone()
+            if (
+                not row
+                or opts.get("paused")
+                or not opts["release_local"]
+                or _excluded(row["relative"], opts["exclude"])
+            ):
+                raise Conflict("Backup link changed during release")
+
     def _release_link(self, watch: str, row: WorkRow, marker: str | None) -> None:
         source = Path(row["local"])
-        if os.path.lexists(source):
+        if row["provider"]:
+            with self._db() as db:
+                w = self._get(db, watch)
+                opts = json.loads(w["options"])
+                provider = self._provider(opts)
+                if not provider or opts.get("paused") or not opts["release_local"]:
+                    return
+            rec = self.s._record(row["path"])
+            if not rec.matches_link(row["revision"]) or rec.info.sha256 != row["digest"]:
+                raise Conflict("Remote destination changed before release")
+            self._check_root(w)
+            with self.s.lifecycle._release_guard(rec, marker):
+                self._check_release_link(watch, row["id"])
+                provider.release(
+                    RangeSource(row["provider"], row["local"], row["stamp"], row["size"]),
+                    row["digest"],
+                )
+        elif os.path.lexists(source):
             if source.resolve() != source or json.dumps(identity(source.lstat())) != row["stamp"]:
                 raise Conflict("Source changed before release")
             rec = self.s._record(row["path"])
-            if rec.revision() != row["revision"]:
+            if not rec.matches_link(row["revision"]):
                 raise Conflict("Remote destination changed before release")
 
             def check(current: Record, info: os.stat_result) -> None:
                 if (
-                    current.revision() != row["revision"]
+                    not current.matches_link(row["revision"])
                     or json.dumps(identity(info)) != row["stamp"]
                 ):
                     raise Conflict("Linked file changed before release")
-                with self.s.jobs._db() as conn:
-                    if not conn.execute(
-                        "SELECT 1 FROM links WHERE watch=? AND job=? AND released=0",
-                        (watch, row["id"]),
-                    ).fetchone():
-                        raise Conflict("Backup link changed during release")
+                self._check_release_link(watch, row["id"])
 
             self.s.lifecycle._release(
                 row["path"], source, rec.info.sha256, marker, before_release=check
@@ -504,7 +1024,13 @@ class Backups:
             db.execute("DELETE FROM release_attempts WHERE watch=? AND job=?", (watch, row["id"]))
 
     def run_pending(self, *, limit: int = 100, timeout: float | None = None) -> list[Job]:
-        """Run one host tick, including one discovery page for each due watch."""
+        """Run discovery, the shared transfer queue (including standalone jobs) and release."""
+        return self.tick(limit=limit, timeout=timeout, transfer=True)
+
+    def tick(
+        self, *, limit: int = 100, timeout: float | None = None, transfer: bool = False
+    ) -> list[Job]:
+        """Advance watches independently when a continuous transfer worker is running."""
         self.s._require(Permission.DELETE)
         page_size(limit)
         with self._db() as db:
@@ -523,7 +1049,7 @@ class Backups:
                 raise
             except Exception as exc:
                 self._record_tick(watch, exc)
-        jobs = self.s.jobs.run_pending(limit=limit, timeout=timeout)
+        jobs = self.s.jobs.run_pending(limit=limit, timeout=timeout) if transfer else []
         for watch in ready:
             try:
                 self._release(watch, limit)

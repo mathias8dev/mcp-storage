@@ -33,6 +33,7 @@ cloud_indexes = table(
     ident("key"),
     sa.Column("checksum", sa.String(64), nullable=False),
     sa.Column("published", sa.Boolean, nullable=False),
+    sa.Column("lazy", sa.Boolean, nullable=False, server_default=sa.false()),
 )
 folders = table("folders", sa.Column("path", sa.String(1024), primary_key=True))
 backup_leases = table(
@@ -78,6 +79,13 @@ transfers = table(
     sa.Column("part_size", sa.Integer, nullable=False),
     sa.Column("direct", sa.Boolean, nullable=False),
     sa.Column("compression", sa.String(16), nullable=False),
+    sa.Column("policy", sa.String(16), nullable=False, server_default="create_only"),
+    sa.Column("expected_sha256", sa.String(64)),
+    sa.Column("generation", sa.String(32)),
+)
+# An update fenced to the very same digest cannot grow logical storage.
+reservation_bytes = sa.case(
+    (transfers.c.expected_sha256 == transfers.c.digest, 0), else_=transfers.c.size
 )
 parts = table(
     "parts",

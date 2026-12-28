@@ -450,3 +450,28 @@ def test_interleaved_upload_reads_seal_each_pending_frame_once(monkeypatch):
         assert bytes(a) == seal(0, blocks[0])
         assert bytes(b) == seal(1, blocks[1])
     assert positions == [0, 1]
+
+
+def test_host_keyring_is_optional_and_validates_active_version(tmp_path):
+    import base64
+    import json
+
+    from mcp_storage import Invalid
+
+    assert EncryptionPolicy.from_env(env={}) is None
+    data = {
+        "active": "v2",
+        "keys": {
+            "v1": base64.b64encode(b"a" * 32).decode(),
+            "v2": base64.b64encode(b"b" * 32).decode(),
+        },
+    }
+    secret = tmp_path / "keyring"
+    secret.write_text(json.dumps(data))
+    assert (
+        EncryptionPolicy.from_env(env={"MCP_STORAGE_KEYRING_FILE": str(secret)}).wrapping_key
+        == "v2"
+    )
+    data["active"] = "v3"
+    with pytest.raises(Invalid):
+        EncryptionPolicy.from_env(env={"MCP_STORAGE_KEYRING": json.dumps(data)})

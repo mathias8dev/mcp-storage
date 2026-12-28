@@ -1,6 +1,7 @@
 import {
   Finder, dirname, formatFileSize, selectSelectedItems, useFinder, useFinderStore, type FileItem, type Location,
 } from "@marimo-team/react-finder";
+import { Operations, PolicySelect } from "./operations";
 import { Size } from "react-stately/useVirtualizerState";
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type RefObject } from "react";
 import { catalogConnection, type FileManagerConnection, type Source } from "./connection";
@@ -21,6 +22,7 @@ function TransferQueue({ client, dir, refresh, bindDrop, input }: {
   const controller = useRef<AbortController | null>(null);
   const [resume, setResume] = useState("");
   const [showResume, setShowResume] = useState(false);
+  const [policy, setPolicy] = useState("create_only");
   const [direct, setDirect] = useState(false);
   const [running, setRunning] = useState(false);
   const [job, setJob] = useState<{ name: string; message: string; progress?: UploadProgress }>();
@@ -38,7 +40,7 @@ function TransferQueue({ client, dir, refresh, bindDrop, input }: {
       for (const file of files) {
         setJob({ name: file.name, message: "Checking file…" });
         const saved = await client.send(file, dir, progress => setJob({ name: file.name, message: "Uploading", progress }),
-          task.signal, { resume: resume || undefined, direct });
+          task.signal, { resume: resume || undefined, direct, policy });
         completed++;
         refresh();
         setJob({ name: saved.path, message: completed > 1 ? completed + " files uploaded" : "Upload complete" });
@@ -87,6 +89,7 @@ function TransferQueue({ client, dir, refresh, bindDrop, input }: {
         setResume(showResume ? "" : job?.progress?.id ?? "");
         setShowResume(!showResume);
       }}>Resume</button>}
+      {!resume && <PolicySelect value={policy} change={setPolicy} disabled={running}/>}
       {client.has("sign_upload_part") && !resume && <label className="check"><input type="checkbox" checked={direct} disabled={running} onChange={e => setDirect(e.currentTarget.checked)} /> Direct to cloud</label>}
     </div>
     {showResume && <label className="field resume">Upload ID<input value={resume} placeholder="Paste an upload ID" onChange={e => setResume(e.currentTarget.value.trim())} disabled={running} /></label>}
@@ -407,6 +410,7 @@ function Browser({ source, client, manager, openFolder, error, setError }: {
         }} />
         {query && <button aria-label="Clear search" onClick={() => setQuery("")}>×</button>}
       </label>}
+      {source.kind === "catalog" && <Operations source={source} manager={manager} file={catalogFile} refresh={refresh}/>}
       <button className="shortcut-help" type="button" aria-label="Keyboard shortcuts" onClick={() => setHelp(true)}>?</button>
     </header>
     <div className="workspace">

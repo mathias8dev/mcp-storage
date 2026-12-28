@@ -28,6 +28,14 @@ JOB_INDEXES = (
 )
 
 WATCHES = (
+    "CREATE TABLE IF NOT EXISTS imported_receipts(scope TEXT PRIMARY KEY)",
+    """CREATE TABLE IF NOT EXISTS job_origins(
+        job TEXT PRIMARY KEY, source TEXT NOT NULL, stamp TEXT NOT NULL,
+        submitted_ns BIGINT NOT NULL, snapshot INTEGER NOT NULL)""",
+    "CREATE INDEX IF NOT EXISTS latest_origin ON job_origins(source,submitted_ns)",
+    "CREATE TABLE IF NOT EXISTS recovered_sources(provider TEXT PRIMARY KEY)",
+    """CREATE TABLE IF NOT EXISTS scan_issues(
+        watch TEXT NOT NULL, relative TEXT NOT NULL, PRIMARY KEY(watch,relative))""",
     """CREATE TABLE IF NOT EXISTS watches(
         id TEXT PRIMARY KEY, source TEXT NOT NULL, root_id TEXT NOT NULL,
         destination TEXT UNIQUE NOT NULL, options TEXT NOT NULL,

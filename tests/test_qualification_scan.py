@@ -32,7 +32,10 @@ def test_paged_discovery_visits_each_entry_at_most_twice(factory, tmp_path, monk
 
     monkeypatch.setattr("mcp_storage.watch.os.scandir", instrumented)
     for _ in range((files + page_size - 1) // page_size + 1):
-        if store.backups.scan(watch, limit=page_size):
+        before = visits
+        done = store.backups.scan(watch, limit=page_size)
+        assert visits - before <= page_size
+        if done:
             break
     else:
         pytest.fail("Discovery did not finish in one pass")

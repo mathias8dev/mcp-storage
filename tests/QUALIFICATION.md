@@ -11,19 +11,25 @@ with a PostgreSQL queue and distinct SDK roots.
 uv run --locked --all-extras pytest -q
 ~~~
 
-The combined SQLite/PostgreSQL run passed 544 cases. The final multipart change
-was followed by a 77-case run covering encryption, jobs, the bounded large-file
-tests and shared transfers. Three shared-worker scenarios run on PostgreSQL
-and are skipped on SQLite. The seven browser tests passed separately.
+The same tests run against SQLite and the disposable PostgreSQL service.
+Shared worker cases need PostgreSQL. Run the separate large-file cases with
+`MCS_RUN_LARGE=1` on a volume with enough space for the fixture server and
+restored output. This covers clear and encrypted 20 GiB uploads and a 30 GiB
+range source, including restart, cold recovery and digest comparison. The
+range test forbids staging and checks the SDK working directory size. The
+provider is local. Results do not establish live Backblaze performance.
 
-The [large file instructions](../README.md#development) describe the separate
-20 GiB multipart and restore test. The browser suite runs separately with
-Playwright under `ui/`.
+Run `npm run check`, `npm run check-package` and `npm test` under `ui/` for the
+browser contract. The Universal Sandbox repository exercises the same bundle
+in an iframe and the gateway with a real MCP client and a disposable provider.
 
 ## Coverage by workflow
 
 | Workflow | Conditions exercised | Invariants checked |
 | --- | --- | --- |
+| MCP policies | Unexpected parameters, replacement, append, metadata races, create/delete races, identical uploads at quota | The runtime rejects unknown fields. Retention applies after verification. An older request cannot replace a newer revision. |
+| Cross-version transfer | A one-byte change in a 13 MiB raw object | The unchanged provider ranges use server-side copy and the modified 5 MiB part is transmitted. The original SHA-256 remains verifiable. |
+| Recovery of receipts | Receipt publication failure, retry and cold recovery | Failed publication defers completion. Recovery imports history without physical paths or replaying writes. |
 | Upload and quota | Inline and signed parts, wrong digest at the correct length, competing completions, late PUT after abort, multipart interruption | Incomplete data never become a published file. Resumption reuses confirmed parts. Quota reservations are released. |
 | Payload representations | Damaged block indexes, single-frame legacy XZ or Zstandard, damaged prepared representation or receipt | Whole-object reads remain verifiable independently. Range reads reject bad indexes. After repair, reconstruction preserves the original digest. |
 | Catalogue mutations | Seeded sequences of replace, append, rename, copy, archive, trash, restore, purge and metadata changes | The catalogue, history, retained unique bytes and restored content match an independent model. |

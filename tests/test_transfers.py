@@ -152,3 +152,79 @@ def test_raw_assembly_does_not_spool_and_dedup_still_checks_bytes(factory, monke
         else:
             assert uploads.complete(t.id).sha256 == digest(data)
             assert store.read(name) == data
+
+
+@pytest.mark.parametrize("policy", ["create_only", "skip_unchanged", "versioned", "latest_only"])
+def test_resumable_policy_restart_and_concurrent_writer(factory, policy):
+    from mcp_storage import Conflict
+
+    store = factory()
+    tx = store.transfers
+    before = store.save("dest", b"first")
+    if policy in ("create_only", "skip_unchanged"):
+        with pytest.raises(Conflict):
+            tx.prepare("dest", 4, digest(b"next"), policy=policy)
+        if policy == "skip_unchanged":
+            t = tx.prepare("dest", 5, before.sha256, policy=policy)
+            tx.put(t.id, 0, b"first")
+            assert tx.complete(t.id) == before
+        return
+    t = tx.prepare("dest", 4, digest(b"next"), policy=policy, expected_sha256=before.sha256)
+    tx.put(t.id, 0, b"next")
+    store.set_metadata("dest", {"a": "b"}, before.sha256)
+    store.set_metadata("dest", {}, before.sha256)
+    with pytest.raises(Conflict):
+        tx.complete(t.id)
+    tx.abort(t.id)
+    t = tx.prepare("dest", 4, digest(b"next"), policy=policy)
+    tx.put(t.id, 0, b"next")
+    assert tx.complete(t.id) == tx.complete(t.id)
+    assert store.read("dest") == b"next"
+    assert len(store.versions.list_versions("dest").entries) == int(policy == "versioned")
+    store.rename("dest", "elsewhere")
+    store.rename("elsewhere", "dest")
+    with pytest.raises(Conflict):
+        tx.complete(t.id)
+
+
+def test_verified_identical_update_does_not_need_a_second_quota_reservation(factory):
+    store = factory(quota_bytes=5)
+    item = store.save("doc", b"12345")
+    transfer = store.transfers.prepare("doc", 5, item.sha256, policy="skip_unchanged")
+    assert store.admin.quota().reserved_bytes == 0
+    store.transfers.put(transfer.id, 0, b"12345")
+    assert store.transfers.complete(transfer.id) == item
+    assert store.admin.quota().used_bytes == 5
+
+
+def test_text_uses_host_inline_budget(factory):
+    store = factory(inline_transfer_bytes=1024**2)
+    text = "é" * 250000
+    store.write_text("doc", text)
+    assert store.read_text("doc") == text
+
+
+def test_latest_upload_interrupted_before_retention_is_not_complete(factory, monkeypatch):
+    store = factory()
+    store.save("doc", b"before")
+    tx = store.transfers
+    upload = tx.prepare("doc", 5, digest(b"after"), policy="latest_only")
+    tx.put(upload.id, 0, b"after")
+
+    def fail(*args):
+        raise OSError("retention interrupted")
+
+    with monkeypatch.context() as change:
+        change.setattr(store, "_prune_verified", fail)
+        with pytest.raises(OSError):
+            tx.complete(upload.id)
+    assert store.read("doc") == b"after"
+    assert len(store.versions.list_versions("doc").entries) == 1
+    assert tx.status(upload.id).upload.state == "finalizing"
+    store.close()
+    store = factory()
+    with pytest.raises(Conflict):
+        store.transfers.abort(upload.id)
+    assert store.transfers.complete(upload.id).sha256 == upload.digest
+    assert not store.versions.list_versions("doc").entries
+    assert store.transfers.status(upload.id).upload.state == State.COMPLETED

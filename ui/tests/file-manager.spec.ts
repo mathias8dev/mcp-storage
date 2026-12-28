@@ -1,5 +1,18 @@
-import { expect, test, type Request } from "@playwright/test";
+import { expect, test, type APIRequestContext, type Request } from "@playwright/test";
 import { readFile } from "node:fs/promises";
+
+function toolCaller(request: APIRequestContext) {
+  const headers = { Accept: "application/json, text/event-stream" };
+  let id = 0;
+  return async function tool(name: string, args: Record<string, unknown>) {
+    const response = await request.post("/mcp", {
+      headers, data: { jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name, arguments: args } },
+    });
+    const envelope = await response.json();
+    expect(envelope.result?.isError).toBeFalsy();
+    return envelope.result.structuredContent;
+  }
+}
 
 test("navigate, create, preview, download, trash and recover files", async ({ page }) => {
   const pageErrors: string[] = [];
@@ -152,16 +165,7 @@ test("follows the server cursor and resumes an interrupted upload", async ({ pag
   const data = Buffer.alloc(310_000, "r");
   const { createHash } = await import("node:crypto");
   const sha256 = createHash("sha256").update(data).digest("hex");
-  const headers = { Accept: "application/json, text/event-stream" };
-  let id = 0;
-  async function tool(name: string, args: Record<string, unknown>) {
-    const response = await request.post("/mcp", {
-      headers, data: { jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name, arguments: args } },
-    });
-    const envelope = await response.json();
-    expect(envelope.result?.isError).toBeFalsy();
-    return envelope.result.structuredContent;
-  }
+  const tool = toolCaller(request);
   for (let index = 0; index < 103; index++) {
     await tool("storage_write_text", { path: "Pages/" + String(index).padStart(3, "0") + ".txt", text: "page" });
   }
@@ -361,4 +365,53 @@ test("keeps context mutations out of a read-only manifest", async ({ page }) => 
   await page.keyboard.press("Control+f");
   await expect(page.getByRole("searchbox", { name: "Search files" })).toBeFocused();
   expect(calls.every(name => ["storage_open_file_manager", "storage_list_files"].includes(name))).toBe(true);
+});
+
+test("select a versioning policy for a second upload and edit its metadata", async ({page}) => {
+  await page.goto("/storage");
+  const browser = page.getByRole("grid", { name: "Files and folders" });
+  await expect(browser.getByText("Notes.txt", { exact: true })).toBeVisible();
+  await page.getByLabel("Write policy").selectOption("versioned");
+  await page.locator('input[type="file"]').setInputFiles({name:"Notes.txt", mimeType:"text/plain", buffer:Buffer.from("revision")});
+  await expect(page.getByText("Upload complete")).toBeVisible();
+  await browser.getByText("Notes.txt", {exact:true}).click();
+  await page.getByRole("button", {name:"Storage",exact:true}).click();
+  const panel = page.getByRole("dialog",{name:"Storage controls"});
+  await expect(panel.getByText("Watched folders")).toHaveCount(0);
+  await panel.getByLabel("Metadata (JSON)").fill('{"project":"test"}');
+  await panel.getByText("Save metadata").click();
+  await expect(panel.getByRole("status")).toContainText("project");
+});
+
+
+test("resume retention without resending the verified payload", async ({page, request}) => {
+  const name = "retention.dat";
+  const data = Buffer.from("published data");
+  const { createHash } = await import("node:crypto");
+  const sha256 = createHash("sha256").update(data).digest("hex");
+  const tool = toolCaller(request);
+  const transfer = await tool("storage_prepare_upload", {path: name, size: data.length, sha256, policy: "latest_only"});
+  await tool("storage_upload_part", {upload_id: transfer.id, position: 0, data_base64: data.toString("base64")});
+  await tool("storage_complete_upload", {upload_id: transfer.id});
+  const sent: string[] = [];
+  await page.route("**/mcp", async route => {
+    const req = route.request();
+    if (req.method() !== "POST") return route.continue();
+    const name = req.postDataJSON().params?.name;
+    if (name === "storage_transfer_status") {
+      const response = await route.fetch();
+      const json = await response.json();
+      // Replay the intermediate state after publication and before retention confirmation.
+      json.result.structuredContent.upload.state = "finalizing";
+      return route.fulfill({response, json});
+    }
+    if (name?.endsWith("_upload") || name === "storage_upload_part") sent.push(name);
+    await route.continue();
+  });
+  await page.goto("/storage");
+  await page.getByRole("button", {name: "Resume", exact: true}).click();
+  await page.getByLabel("Upload ID").fill(transfer.id);
+  await page.locator('input[type="file"]').setInputFiles({name, mimeType:"application/octet-stream", buffer:data});
+  await expect(page.getByText("Upload complete")).toBeVisible();
+  expect(sent).toEqual(["storage_complete_upload"]);
 });

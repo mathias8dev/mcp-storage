@@ -27,6 +27,7 @@ from .model import (
     Missing,
     Permission,
     QuotaExceeded,
+    UploadPolicy,
     logical,
 )
 from .payload import BLOCK, consume
@@ -43,6 +44,7 @@ _STAGE_GRACE = 60
 
 class State(StrEnum):
     OPEN = "open"
+    FINALIZING = "finalizing"
     COMPLETED = "completed"
     ABORTED = "aborted"
 
@@ -58,6 +60,9 @@ class Upload:
     state: State
     expires: int
     compression: Compression
+    policy: UploadPolicy
+    expected_sha256: str | None
+    generation: str | None
 
     @property
     def count(self) -> int:
@@ -151,9 +156,14 @@ class Transfers:
         if data is None or data["expires"] <= time.time():
             raise Missing("No such unexpired upload")
         upload = Upload(
-            **{k: v for k, v in data.items() if k not in ("space", "state", "compression")},
+            **{
+                k: v
+                for k, v in data.items()
+                if k not in ("space", "state", "compression", "policy")
+            },
             state=State(data["state"]),
             compression=Compression(data["compression"]),
+            policy=UploadPolicy(data["policy"]),
         )
         if require_open and upload.state != State.OPEN:
             raise Conflict("Upload is closed")
@@ -193,9 +203,16 @@ class Transfers:
         sha256: str,
         direct: bool = False,
         compression: Compression = Compression.NONE,
+        policy: UploadPolicy = UploadPolicy.CREATE_ONLY,
+        expected_sha256: str | None = None,
     ) -> Upload:
         """Reserve bytes for a resumable upload until its inactivity deadline."""
         self.s._require(Permission.WRITE)
+        policy = UploadPolicy(policy)
+        if policy != UploadPolicy.CREATE_ONLY or expected_sha256 is not None:
+            self.s._require(Permission.READ)
+        if policy in (UploadPolicy.LATEST_ONLY, UploadPolicy.VERSIONED):
+            self.s._require(Permission.DELETE)
         _identity(sha256, size)
         logical(path)
         if direct:
@@ -208,9 +225,22 @@ class Transfers:
         unit = self.s._pool.part_size(size) if direct else self.s._inline_transfer_bytes
         ident = uuid4().hex
         with self.db.transaction() as c:
-            self.db.check_slot(c, path)
+            try:
+                current = self.db.lookup(c, path)
+            except Missing:
+                if expected_sha256 is not None:
+                    raise Conflict("Expected destination missing") from None
+                self.db.check_slot(c, path)
+            else:
+                if current.info.archived or policy == UploadPolicy.CREATE_ONLY:
+                    raise Conflict("Destination occupied")
+                if expected_sha256 is not None and current.info.sha256 != expected_sha256:
+                    raise Conflict("Destination changed")
+                if policy == UploadPolicy.SKIP_UNCHANGED and current.info.sha256 != sha256:
+                    raise Conflict("Different content at destination")
+                expected_sha256 = current.info.sha256
             available = self.s.admin._quota(c).available_bytes
-            if available is not None and size > available:
+            if expected_sha256 != sha256 and available is not None and size > available:
                 raise QuotaExceeded("Upload exceeds available quota")
             c.execute(
                 transfers.insert().values(
@@ -224,6 +254,9 @@ class Transfers:
                     state=State.OPEN.value,
                     expires=int(time.time()) + self.s._upload_idle_seconds,
                     compression=Compression(compression).value,
+                    policy=policy.value,
+                    expected_sha256=expected_sha256,
+                    generation=self.db.generation(c, path),
                 )
             )
             return self._get(c, ident)
@@ -293,7 +326,7 @@ class Transfers:
         return Put(url, length, now + ttl)
 
     def status(self, upload_id: str, position: int = 0, limit: int = 20) -> Progress:
-        """Check received indices in a window of up to 100 parts, or the final state."""
+        """List received indices (up to 100). Retry complete_upload if finalizing."""
         self.s._require(Permission.WRITE)
         if not 1 <= limit <= 100 or position < 0:
             raise Invalid("Invalid transfer page")
@@ -350,7 +383,16 @@ class Transfers:
         t = self._get(c, ident)
         if (path, digest, size) != (t.path, t.digest, t.size):
             raise IntegrityError("Final upload mismatch")
-        self._finish(c, t, State.COMPLETED)
+        # Close part admission without announcing that retention succeeded.
+        state = State.FINALIZING if t.policy == UploadPolicy.LATEST_ONLY else State.COMPLETED
+        self._finish(c, t, state)
+
+    def _published(self, c: sa.Connection, ident: str, path: str) -> None:
+        c.execute(
+            transfers.update()
+            .where(transfers.c.space == self.space, transfers.c.id == ident)
+            .values(generation=self.db.generation(c, path))
+        )
 
     def _chunks(self, t: Upload) -> Iterator[bytes]:
         if t.direct:
@@ -362,8 +404,9 @@ class Transfers:
                 with op.open(key, "rb") as src:
                     yield from consume(src)
             return
-        for start in range(0, t.count, 16):
-            end = min(t.count, start + 16)
+        batch = max(1, min(16, 8 * 1024**2 // t.part_size))
+        for start in range(0, t.count, batch):
+            end = min(t.count, start + batch)
             with self.db.engine.connect() as c:
                 rows = c.execute(
                     sa.select(parts.c.body)
@@ -385,7 +428,21 @@ class Transfers:
             current = self.db.lookup(c, t.path)
         if current.info.sha256 != t.digest or current.info.size != t.size:
             raise Conflict("Completed file has changed")
-        self.s._verify_record(current)
+        self.s._verify_record(current, generation=t.generation)
+        if t.state == State.FINALIZING:
+            self.s._prune_verified(current, t.generation)
+            # Record success only after the remote recovery update also returned.
+            # A crash here can repeat the generation-guarded prune safely.
+            with self.db.locked() as c:
+                c.execute(
+                    transfers.update()
+                    .where(
+                        transfers.c.space == self.space,
+                        transfers.c.id == t.id,
+                        transfers.c.state == State.FINALIZING.value,
+                    )
+                    .values(state=State.COMPLETED.value)
+                )
         return current.info
 
     def complete(self, upload_id: str) -> FileInfo:
@@ -395,7 +452,11 @@ class Transfers:
         # cloud tree. Enter through the writer path so the outbox is retried.
         with self.db.transaction() as c:
             t = self._touch(c, self._get(c, upload_id, require_open=False))
-        if t.state == State.COMPLETED:
+        if t.policy in (UploadPolicy.LATEST_ONLY, UploadPolicy.VERSIONED):
+            self.s._require(Permission.READ, Permission.DELETE)
+        if t.policy == UploadPolicy.SKIP_UNCHANGED:
+            self.s._require(Permission.READ)
+        if t.state in (State.COMPLETED, State.FINALIZING):
             return self._confirmed(t)
         if t.state != State.OPEN:
             raise Conflict("Upload was cancelled")
@@ -424,7 +485,20 @@ class Transfers:
             if t.compression == Compression.NONE
             else _Reader(verified())
         )
-        return self.s._save(t.path, source, t.compression, None, t.id)
+        saved = self.s._save(
+            t.path,
+            source,
+            t.compression,
+            t.expected_sha256,
+            t.id,
+            generation=t.generation,
+            skip_unchanged=t.policy == UploadPolicy.SKIP_UNCHANGED,
+        )
+        if t.policy == UploadPolicy.LATEST_ONLY:
+            with self.db.locked() as c:
+                published = self._get(c, t.id, require_open=False)
+            return self._confirmed(published)
+        return saved
 
     def import_url(
         self,

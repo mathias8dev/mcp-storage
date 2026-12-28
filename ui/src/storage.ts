@@ -16,7 +16,7 @@ const revisionPage = z.object({
 });
 const upload = z.object({
   id: z.string(), path: z.string(), size: binary, digest: z.string(),
-  part_size: binary.positive(), direct: z.boolean(), state: z.enum(["open", "completed", "aborted"]),
+  part_size: binary.positive(), direct: z.boolean(), state: z.enum(["open", "finalizing", "completed", "aborted"]),
 });
 const status = z.object({ upload, received: binary.array(), next_position: binary.nullable() });
 const segment = z.object({ file: original, data_base64: z.string(), next_offset: binary.nullable() });
@@ -279,7 +279,7 @@ export function createStorageClient(connection: Connection) {
     directory: string,
     report: (progress: UploadProgress) => void,
     signal: AbortSignal,
-    options: { resume?: string; direct?: boolean } = {},
+    options: { resume?: string; direct?: boolean; policy?: string } = {},
   ) {
     const hash = sha256.create();
     for (let offset = 0; offset < file.size; offset += 1024 * 1024) {
@@ -294,7 +294,7 @@ export function createStorageClient(connection: Connection) {
       { upload_id: id, position, limit: 100 }, requestSignal));
     let previous = resume ? await getStatus(resume) : undefined;
     const session = previous?.upload ?? upload.parse(await call("prepare_upload", {
-      path, size: file.size, sha256: digest, direct: options.direct ?? false,
+      path, size: file.size, sha256: digest, direct: options.direct ?? false, policy: options.policy ?? "create_only",
     }, signal));
     if (session.size !== file.size || session.digest !== digest) throw new Error("Choose the original file to resume this transfer");
     if (session.state === "aborted") throw new Error("This transfer was cancelled");

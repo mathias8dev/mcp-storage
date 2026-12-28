@@ -130,6 +130,8 @@ class Diagnostics:
     received_bytes: int
     confirmed_upload_bytes: int
     stalled: int
+    range_source_bytes: int
+    verified_bytes: int
 
 
 @dataclass(frozen=True)
@@ -415,6 +417,7 @@ class TransferPool:
         self._requests: set[_Request] = set()
         self._first_byte = self._live_rate = 0.0
         self._sent = self._received = self._confirmed = 0
+        self._source_bytes = self._verified_bytes = 0
         self._decayed = 0.0
         self._buffered = 0
         self._active = self._preparing = self._peak = self._outstanding = 0
@@ -499,7 +502,17 @@ class TransferPool:
                 self._received,
                 self._confirmed,
                 sum(time.monotonic() - r.last >= 30 for r in self._requests),
+                self._source_bytes,
+                self._verified_bytes,
             )
+
+    def verified(self, size: int) -> None:
+        with self._lock:
+            self._verified_bytes += size
+
+    def source_read(self, size: int) -> None:
+        with self._lock:
+            self._source_bytes += size
 
     def reused(self, size: int) -> None:
         with self._lock:

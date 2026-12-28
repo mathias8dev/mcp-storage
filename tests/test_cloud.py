@@ -236,7 +236,7 @@ def test_direct_put(factory, cloud, prefix):
 
 
 @pytest.mark.parametrize("cloud_recovery", [False, True])
-def test_complete_tool_catalog_and_export(factory, cloud, cloud_recovery):
+def test_complete_tool_catalog_and_export(factory, cloud, cloud_recovery, tmp_path):
     import asyncio
 
     from mcp.server.fastmcp import FastMCP
@@ -246,7 +246,16 @@ def test_complete_tool_catalog_and_export(factory, cloud, cloud_recovery):
     from mcp_storage.tools import register_storage_tools
 
     app = FastMCP("full")
-    s = factory(s3=cloud[0], import_hosts=("files.example.org",), cloud_recovery=cloud_recovery)
+    s = factory(
+        root=tmp_path / "store",
+        s3=cloud[0],
+        import_hosts=("files.example.org",),
+        cloud_recovery=cloud_recovery,
+    )
+    if cloud_recovery:
+        source = tmp_path / "outputs"
+        source.mkdir()
+        s.backups.register_directory("outputs", source)
     register_storage_tools(app, s, features=StorageFeature)
     names = [
         "list_files",
@@ -314,13 +323,29 @@ def test_complete_tool_catalog_and_export(factory, cloud, cloud_recovery):
         "backup_status",
         "verify_backup",
         "watch_status",
+        "list_watches",
+        "update_watch",
+        "pause_watch",
+        "resume_watch",
         "scan_watch",
         "unwatch",
         "run_pending_watches",
         "health",
     ]
     if cloud_recovery:
-        names.extend(["audit_recovery", "repair_file"])
+        import re
+        from pathlib import Path
+
+        names.extend(["audit_recovery", "repair_file", "watch_folder"])
+        readme = (Path(__file__).parents[1] / "README.md").read_text()
+        documented = [
+            name
+            for line in readme.splitlines()
+            if re.match(r"^\| [A-Z_]+ \|", line)
+            for name in re.findall(r"`(\w+)`", line.split("|")[2])
+        ]
+        assert sorted(documented) == sorted(names)
+        assert f"{len(names)} suffixes" in readme
     content = b"test" * 10000
     f = s.save("media", content, compression=Compression.ARCHIVE)
 
@@ -348,3 +373,47 @@ def test_complete_tool_catalog_and_export(factory, cloud, cloud_recovery):
             assert httpx.get(link["url"]).status_code == 404
 
     asyncio.run(scenario())
+
+
+def test_history_retries_publication_then_recovers_inert_receipts(
+    factory, cloud, tmp_path, monkeypatch
+):
+    from mcp_storage import UploadOrigin
+    from mcp_storage.cloud_tree import CloudTree
+    from mcp_storage.jobs import JobState
+
+    provider, _ = cloud
+    store = factory(s3=provider, cloud_recovery=True)
+    store.jobs.enable_history("workspace")
+    source = tmp_path / "host-private-file"
+    source.write_bytes(b"movie")
+    origin = UploadOrigin("original", "etag", 123, True)
+    transfer = store.jobs.enqueue_upload("backup", source, origin=origin)
+    publish = CloudTree.write_record
+
+    def fail_receipt(self, key, data, **kw):
+        if "/operations/v1/jobs/" in key:
+            assert b"host-private-file" not in data
+            raise ConnectionError("interrupted")
+        return publish(self, key, data, **kw)
+
+    with monkeypatch.context() as change:
+        change.setattr(CloudTree, "write_record", fail_receipt)
+        assert store.jobs.run_pending()[0].state == JobState.WAITING
+    store.jobs.retry(transfer.id)
+    (done,) = store.jobs.run_pending()
+    assert done.state == JobState.DONE
+    assert store.jobs.latest_upload("original") == (done, origin)
+    from contextlib import closing
+
+    from mcp_storage import Storage
+
+    with closing(
+        Storage(tmp_path / "cold", namespace=store._space, s3=provider, cloud_recovery=True)
+    ) as cold:
+        cold.jobs.enable_history("workspace")
+        assert cold.jobs.latest_upload("original") == (done, origin)
+        assert cold.jobs.status(transfer.id).sha256 == done.sha256
+        with pytest.raises(Conflict):
+            cold.jobs.retry(transfer.id)
+        assert cold.jobs.run_pending() == []

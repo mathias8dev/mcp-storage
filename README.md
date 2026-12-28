@@ -60,7 +60,7 @@ The host starts its usual transport. It authenticates callers and selects the na
 
 ### Tool catalog
 
-These 71 suffixes are available across eight groups. Registration intersects the selected groups with provider availability and permissions.
+These 76 suffixes are available across eight groups. Registration intersects the selected groups with provider availability and permissions.
 
 | StorageFeature | Tool suffixes | Authority |
 | --- | --- | --- |
@@ -68,7 +68,7 @@ These 71 suffixes are available across eight groups. Registration intersects the
 | FILES | `save_file`, `copy_file`, `rename_file`, `archive_file`, `restore_file`, `delete_file` | Create needs write. Copy and archive changes also need read. Rename additionally needs delete. Permanent deletion needs delete and the digest. |
 | FILES | `read_text`, `exists`, `write_text`, `update_file`, `append_file`, `set_metadata`, `batch_operations` | Reading needs read. Creating text needs write. Metadata needs both. Replacing, appending and batches require both plus delete. |
 | DIRECTORIES | `create_directory`, `move_directory`, `copy_directory`, `delete_directory`, `tree`, `directory_size` | Create needs write, listing needs read, copy needs both. Move also needs delete. Recursive deletion needs read and delete. |
-| TRANSFERS | `prepare_upload`, `upload_part`, `transfer_status`, `complete_upload`, `abort_upload`, `sign_upload_part`, `import_url` | Write. Direct uploads also require share, a bucket and botocore. Imports require an explicit origin allowlist. |
+| TRANSFERS | `prepare_upload`, `upload_part`, `transfer_status`, `complete_upload`, `abort_upload`, `sign_upload_part`, `import_url` | Write. Replacing a file needs read and delete. Comparing an existing digest requires read. Direct uploads also require share, a bucket and botocore. Imports require an explicit origin allowlist. |
 | TRANSFERS | `job_status`, `list_jobs`, `retry_job`, `cancel_job`, `discard_job_work`, `run_pending_jobs` | Read and manage. A worker pass also requires write. |
 | SHARING | `share_file`, `export_file`, `revoke_share` | Cloud and share. Issuing links also requires read. |
 | VERSIONING | `trash_file`, `list_trash`, `restore_trash`, `empty_trash`, `list_versions`, `restore_version` | Delete to trash, read to list, both read and write to recover. Replacing a revision also needs delete. Emptying requires delete and manage. |
@@ -77,11 +77,11 @@ These 71 suffixes are available across eight groups. Registration intersects the
 | ADMIN | `set_quota`, `clear_cache`, `collect_garbage` | Manage. |
 | ADMIN | `audit_recovery`, `repair_file` | Cloud recovery, read and manage. Any repair also requires write. |
 | BACKUP | `backup`, `list_backups`, `restore_backup`, `verify_backup`, `backup_status` | Read and manage. Restoring into the active namespace also needs write. The host configures the Restic repository and schedule. |
-| BACKUP | `watch_status`, `scan_watch`, `unwatch`, `run_pending_watches` | Read, write and manage. Scanning, removing a watch and running a worker pass also need delete. |
+| BACKUP | `watch_folder`, `list_watches`, `watch_status`, `update_watch`, `pause_watch`, `resume_watch`, `scan_watch`, `unwatch`, `run_pending_watches` | Read, write and manage. All except `list_watches` and `watch_status` also need delete. |
 
 Use `ident` for job actions and `after` with `limit` to page through jobs by
 ID. A worker pass accepts `limit` and an optional `timeout`. Watch actions take
-the `watch` ID returned by a watch the host registered. `scan_watch` accepts
+the `watch` ID returned by `watch_folder` or supplied by the host. `scan_watch` accepts
 `limit` and `force`. A watch worker pass accepts `limit` and `timeout`.
 
 Use `audit_recovery(limit=100, cursor=None, repair=False)` for a page of
@@ -92,6 +92,36 @@ restore and `backup_status()` to inspect the scheduled backup.
 MCP calls accept logical catalog paths and IDs. Host code registers watch
 sources and local transfer paths, supplies originals for repair or release,
 and chooses filesystem destinations for recovery.
+
+### Monitoring a host-authorized tree
+
+The host calls `store.backups.register_source("workspace", adapter)` **before**
+`register_storage_tools`. The adapter implements `WatchSource` to identify a
+logical root, page through direct children, test existence, open a revision via
+`RangeAccess` and conditionally release a verified source. Register only trusted
+adapters. The MCP cannot specify an arbitrary host directory. Without a registered
+source, the creation tool stays hidden.
+
+For a service that can read a local directory, use
+`store.backups.register_directory("outputs", Path("/data/outputs"))` instead.
+The path must be separate from the SDK storage root. The MCP receives only
+the provider name and relative paths. Discovery uses the local upload engine.
+After losing the catalog, register the directory again, review the paused
+watches and resume the selected ones.
+
+Call `storage_watch_folder` with these arguments to back up new revisions automatically.
+
+```json
+{"source":"projects","destination":"productions","policy":"versioned",
+ "interval_seconds":300,"exclude":["**/*.tmp"],"delete_remote":false,"release_local":false}
+```
+
+- A source of `""` selects the registered root. Use `provider` when more than one exists.
+- Use `storage_list_watches(after="",limit=100)` and `storage_watch_status(watch)` to check the configuration, scan generation, job counts, pause state and errors.
+- Change `policy`, `interval_seconds`, `exclude`, `delete_remote` or `release_local` with `storage_update_watch(watch,...)`. Existing transfers retain their original policy. `storage_pause_watch` suspends discovery and cleanup. `storage_resume_watch` makes the next scan due. `storage_unwatch` removes the registration.
+- `storage_scan_watch(watch,limit=100,force=false)` advances one discovery page. Repeat while false. True can mean complete, paused or not due. Uploads run separately. `storage_run_pending_watches` also pumps the shared transfer queue, including independent jobs.
+- A continuous host can run `store.jobs.run_worker(stop)` in a dedicated thread and schedule `store.backups.tick()` independently. Otherwise call `store.backups.run_pending()` on a timer.
+- The host can register a verified resumable receiver with `store.jobs.register_sink(name, resolver)`, then call `store.jobs.restore(path,destination,provider=name,expected_sha256=digest)`. A `DownloadSink` returns the verified prefix from `resume()`, acknowledges durable `append(offset,data)` calls and publishes under `commit()` after the receiver checks the full digest. Its idempotent `discard()` removes only unpublished data on cancellation or explicit `discard_job_work`. Transient interruptions retain the verified prefix for retry.
 
 ### Files, revisions and directories
 
@@ -104,7 +134,15 @@ and chooses filesystem destinations for recovery.
 
 Pass an open binary file to `store.save` for large application outputs. To download to a host-selected unused path, call `store.download(path, destination)`. Consume `iter_bytes` to completion for whole-object verification. SDK ranges are capped at 8 MiB. New objects use independently hashed 1 MiB frames, including compressed ranges. Reading a range from a v1 object requires full verification until re-encoded.
 
-Inline MCP writes use base64 and accept 256 KiB by default.
+Inline MCP writes use base64 and accept 256 KiB by default. The negotiated budget applies to text, save, update and append operations. Unknown arguments are rejected before the tool runs.
+`update_file`, `append_file` and `write_text` accept `policy` (default `versioned`).
+Replacing an existing file requires its `expected_sha256`. Without it,
+`write_text` can only create a new file.
+`prepare_upload` accepts `policy` (default `create_only`) and an optional `expected_sha256`.
+The SDK fences the destination at preparation and checks it again before publication.
+`skip_unchanged` accepts matching verified bytes. `versioned` retains revisions.
+`latest_only` prunes older revisions after successful verification.
+
 For multipart uploads and downloads, hosts can set `inline_transfer_bytes` on
 `Storage` to match their gateway's message budget, up to 8 MiB per part. Upload
 sessions return their part size and the file manager discovers the download
@@ -118,7 +156,7 @@ limits. On download, continue with `next_offset` and the first response's
    upload can keep all earlier parts without updating thousands of deadlines on
    each request. The name is checked again on completion.
 2. Submit zero-based parts with `storage_upload_part` using `upload_id`, `position` and `data_base64`. Identical repeats are safe. Alternatively prepare with `direct=true` and call `storage_sign_upload_part` for each position. PUT the original part bytes to the returned URL with the exact returned Content-Length. URLs last at most 15 minutes. Keep them private.
-3. After a restart, inspect `storage_transfer_status` by position. Complete with `storage_complete_upload` or cancel with `storage_abort_upload`. Completion reads all parts, verifies the original size and digest, stages the canonical object and commits the name with the final state. A failed verification publishes nothing. Abort and expiry release reservations through cancellation or cleanup. Outstanding PUTs can still write temporary data until their signatures expire.
+3. After a restart, inspect `storage_transfer_status` by position. Complete with `storage_complete_upload` or cancel with `storage_abort_upload`. Completion reads all parts, verifies the original size and digest, stages the canonical object and commits the name. A part mismatch prevents publication. If the state is `finalizing`, the file exists but retention has not been confirmed. Retry `storage_complete_upload` with the same ID. No part needs to be resent. Abort and expiry release reservations through cancellation or cleanup. Outstanding PUTs can still write temporary data until their signatures expire.
 4. Inline parts occupy catalog space until closed. Direct parts use separate temporary bucket objects. Raw completion streams the durable parts into an unpublished object and rebuilds its index during verification. Requesting compression can require a raw spool and an encoded copy. Signing avoids relaying the request body through MCP. Completion still reads the staged data and verifies the final object, which can incur transfer costs.
 
 URL imports are disabled by default. Set `import_hosts=("files.example.org",)` in trusted Python code to permit exact HTTPS hosts. Supply the expected size and SHA-256. The importer pins a public address, verifies TLS and rejects redirects.
@@ -193,8 +231,28 @@ Only remove the original source after successful publication. Account for
 old object versions retained by the provider, including metadata versions.
 
 Recovery restores active and archived files, empty folders, revisions, trash,
-deduplication and used bytes. It excludes credentials, quota configuration,
-open transfers, temporary shares, cleanup queues, caches and scheduled jobs.
+deduplication and used bytes. Quotas and logical watches use separate records
+under `_mcs/operations/v1/`, protected by the same archive cipher when enabled.
+Register the same provider after cold recovery, check the source tree and resume
+the paused watches explicitly. Physical host directories, open transfer parts,
+credentials, temporary shares, cleanup queues and caches stay outside recovery.
+
+To keep completed transfer receipts across volume loss, call
+`store.jobs.enable_history("productions")` before starting workers on every
+host sharing the queue. Each success publishes one small record under
+`_mcs/operations/v1/jobs/` using the catalog's encryption policy. After a rebuild,
+successful transfers are queryable again but cannot be replayed. A host may
+supply `origin=UploadOrigin(path, revision, submitted_ns, snapshot=False)` when
+enqueuing an upload to retrieve the latest successful receipt with
+`store.jobs.latest_upload(path)`. Only pass logical names and non-secret revisions.
+A receipt describes a past operation. Verify the current destination and source
+before releasing the original. Active jobs, partial downloads and upload sessions
+need their original working volume. Re-scan recovered watches after reviewing
+their roots and retention settings.
+Use `EncryptionPolicy.from_env()` for an optional host keyring. Set either
+`MCP_STORAGE_KEYRING` or `MCP_STORAGE_KEYRING_FILE` with a JSON document containing
+an `active` version name and a `keys` mapping from names to base64-encoded
+32-byte keys. Keep all required keys independently of the storage volume.
 Garbage left by an interrupted upload may remain in the bucket. New objects
 publish a block index whose checksum is recorded in their recovery references.
 A partial read loads that index on demand and verifies only the touched frames.
@@ -339,6 +397,18 @@ before unlinking it. After an interruption, `store.admin.cleanup()` uses the
 local release journal to verify the remote revision and finish the interrupted
 operation. If either copy has changed, it reports the error and retains the
 original. Automatic release requires a separate explicit watch option.
+
+### Network reuse between revisions
+
+For a raw, unencrypted multipart replacement, the SDK compares the previous
+object's block index and asks S3 to copy unchanged parts internally. Each
+non-final part spans at least 5 MiB. A provider without part-copy support
+can fall back to ordinary uploads. The destination is verified in full.
+A distinct revision remains a complete object. Compression and per-object
+encryption can change the stored representation and use the normal upload path.
+`sent_bytes` counts multipart data once per attempt even if the signer rewinds
+the body. `range_source_bytes` measures reads from registered sources and
+`verified_bytes` counts whole streams checked against their original digest.
 
 ### Adaptive transfers
 
@@ -506,11 +576,12 @@ Allow quota for both revisions until the new one has been verified.
 
 ```python
 from threading import Event
+from mcp_storage import UploadPolicy
 
 watch = store.backups.watch(
     source=Path("/workspace/productions"),
     destination="productions",
-    versioning=True,
+    policy=UploadPolicy.VERSIONED,
     interval_seconds=300,
     delete_remote=False,
     release_local=False,
@@ -535,9 +606,10 @@ stop = Event()
   The timeout applies to the transfer pass. Stop requests take effect between
   ticks. `scan(watch, limit=100, force=True)` advances discovery without
   running jobs. Repeat while it returns false. The interval starts after a
-  full pass. Discovery persists the names in each directory and walks them in
-  pages. Changes to individual entries leave the scan cursor intact. New names
-  discovered after the inventory are picked up on the next pass.
+  full pass. Discovery saves the directory and offset after each page and
+  keeps a bounded set of live iterators. On restart it replays the directory
+  stream to the committed offset. Changes during a scan can be picked up
+  on the next pass. An incomplete inventory blocks deletion reconciliation.
 - Discovery polls ordinary files and directories, including empty folders.
   It skips symlinks, reports unsupported names and continues scanning siblings.
   Case-sensitive exclusions match relative paths. Device, inode, size and
@@ -551,7 +623,8 @@ stop = Event()
 - By default both originals and remote copies remain independent. Explicit
   `delete_remote=True` moves only matching linked files to the catalog trash
   after a completed scan and a second absence check. Empty remote directories
-  remain. Explicit `release_local=True` instead removes verified local originals
+  remain. Excluded files and files released by the watch never count as local
+  deletion requests. Explicit `release_local=True` instead removes verified local originals
   on a recovery-enabled cloud store. These options are mutually exclusive.
   Use private, stable source directories. Stop writers before releasing files.
 - For manual batches use `lifecycle.evict_many(paths)` or

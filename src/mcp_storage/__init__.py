@@ -4,7 +4,7 @@ from .adaptive import Diagnostics, Interrupted, TransferEnvironment, controlled
 from .audit import AuditItem, AuditPage, Finding
 from .directories import Change, Operation
 from .encryption import EncryptionPolicy, KeyProvider, KeyUnavailable, LocalKeyProvider, WrappedKey
-from .jobs import Direction, Job, JobState
+from .jobs import Direction, DownloadSink, Job, JobState, UploadOrigin
 from .model import (
     S3,
     Codec,
@@ -25,7 +25,7 @@ from .model import (
 from .range_source import RangeAccess, RangeFingerprint, RangeSource
 from .salvage import CloudRecovery, SalvageReport
 from .storage import Storage
-from .watch import WatchStatus
+from .watch import WatchEntry, WatchPage, WatchSource, WatchStatus
 
 __all__ = [
     "Storage",
@@ -35,13 +35,18 @@ __all__ = [
     "LocalKeyProvider",
     "WrappedKey",
     "UploadPolicy",
+    "UploadOrigin",
     "WatchStatus",
+    "WatchEntry",
+    "WatchPage",
+    "WatchSource",
     "AuditItem",
     "AuditPage",
     "Finding",
     "CloudRecovery",
     "SalvageReport",
     "Direction",
+    "DownloadSink",
     "Job",
     "JobState",
     "RangeAccess",

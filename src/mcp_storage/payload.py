@@ -490,6 +490,7 @@ class Objects:
             raise IntegrityError("Invalid compressed object") from None
         if length != rec.info.size or digest.hexdigest() != rec.info.sha256:
             raise IntegrityError("Content hash mismatch")
+        self.pool.verified(length)
 
     def verify(self, rec: Record) -> None:
         def check() -> None:

@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 import sqlalchemy as sa
 
@@ -24,6 +25,7 @@ class Operation(StrEnum):
 
 @dataclass(frozen=True)
 class Change:
+    __pydantic_config__ = {"extra": "forbid"}
     operation: Operation
     path: str
     expected_sha256: str
@@ -109,7 +111,10 @@ class Directories:
                 )
                 c.execute(folders.insert().from_select(["space", "path"], copies))
             else:
-                a = c.execute(files.update().where(scope).values(path=moved)).rowcount
+                self.db.vacate(c, sa.select(files.c.path).where(scope))
+                a = c.execute(
+                    files.update().where(scope).values(path=moved, generation=uuid4().hex)
+                ).rowcount
                 b = c.execute(folders.update().where(dirs).values(path=subdir)).rowcount
             if a + b == 0:
                 raise Missing("No such directory")

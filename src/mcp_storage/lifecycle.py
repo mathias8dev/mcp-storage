@@ -126,6 +126,20 @@ class Lifecycle:
         marker = self._batch_marker()
         return [self._release(path, source, digest, marker) for path, source, digest in items]
 
+    def release_verified(
+        self, path: str, expected_sha256: str, release: Callable[[], None]
+    ) -> FileInfo:
+        """Run a host-owned conditional removal under a verified recovery checkpoint."""
+        self.s._require(Permission.READ, Permission.MANAGE, Permission.DELETE)
+        rec = self.s._record(path)
+        if not self.s._db.recovery or not rec.info.remote or rec.info.archived:
+            raise Invalid("Release requires an active recoverable remote file")
+        if rec.info.sha256 != expected_sha256:
+            raise Conflict("Cloud revision changed")
+        with self._release_guard(rec):
+            release()
+        return rec.info
+
     def release_source(self, path: str, source: Path, *, expected_sha256: str) -> FileInfo:
         return self._release(path, source, expected_sha256, None)
 

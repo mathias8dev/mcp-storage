@@ -256,3 +256,29 @@ def test_multipart_confirmation_lost_after_provider_commit(cloud, missing):
 def test_overlapping_uploads_and_download_survive_resource_and_route_changes(cloud):
     result = scenario(cloud[0], "mixed", mixed=True)
     assert result["resource_generations"] >= 2
+
+
+def test_previous_multipart_ranges_are_copied_on_provider(factory, cloud, monkeypatch):
+    from mcp_storage import multipart
+
+    store = factory(s3=cloud[0], cloud_recovery=True)
+    data = random.Random(127).randbytes(13 * MIB)
+    original = store.save("video", data, compression=Compression.NONE)
+    first = store.admin.transfer_diagnostics()
+    assert first.sent_bytes == len(data)
+    assert first.confirmed_upload_bytes == len(data)
+    changed = b"x" + data[1:]
+    calls = []
+    send = multipart._send
+
+    def track(client, **kw):
+        calls.append(kw["ContentLength"])
+        return send(client, **kw)
+
+    monkeypatch.setattr(multipart, "_send", track)
+    store.save("video", changed, compression=Compression.NONE, replace_sha256=original.sha256)
+    after = store.admin.transfer_diagnostics()
+    assert calls == [5 * MIB]
+    assert after.sent_bytes - first.sent_bytes == sum(calls)
+    assert after.reused_bytes - first.reused_bytes >= len(changed) - sum(calls)
+    assert store.admin.verify("video")["sha256"] == hashlib.sha256(changed).hexdigest()

@@ -27,6 +27,7 @@ const fileSource = z.object({
 });
 const copy = z.object({
   source: z.string(), destination: z.string(), submit_tool: z.string(), status_tool: z.string(),
+  restore_tool: z.string().optional(), release_tool: z.string().optional(), options: z.boolean().optional(),
 });
 const manifest = z.union([
   z.object({
@@ -96,6 +97,8 @@ function bind(
   for (const action of configured.copies) {
     enabled.add(action.submit_tool);
     enabled.add(action.status_tool);
+    if (action.restore_tool) enabled.add(action.restore_tool);
+    if (action.release_tool) enabled.add(action.release_tool);
   }
   const connection: Connection = {
     actions: enabled,

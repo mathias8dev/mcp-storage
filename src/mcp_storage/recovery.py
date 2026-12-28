@@ -37,6 +37,7 @@ from .schema import (
     crypto_objects,
     folders,
     history,
+    policy,
     recovery_state,
     references,
 )
@@ -161,6 +162,22 @@ class Recovery:
             if occupied:
                 raise Conflict("Refusing to merge independent catalogs")
             self._rebuild(c, remote)
+            key = "_mcs/operations/v1/quota"
+            if self.objects.op.exists(key):
+                saved = decode(self.tree.read(key))
+                quota = saved.get("limit_bytes")
+                if (
+                    saved.get("namespace") != self.space
+                    or "limit_bytes" not in saved
+                    or (quota is not None and (type(quota) is not int or not 0 <= quota < 2**63))
+                ):
+                    raise IntegrityError("Invalid recovered quota")
+                state = c.execute(sa.select(policy).where(policy.c.space == self.space)).one()
+                if state.quota is not None and state.quota != quota:
+                    raise Conflict("Configured quota differs from recovery policy")
+                if quota is not None and state.used > quota:
+                    raise Conflict("Recovered quota excludes retained data")
+                c.execute(policy.update().where(policy.c.space == self.space).values(quota=quota))
         else:
             # A bare UUID cannot identify the original filename. Do not silently
             # replace an existing namespace with an empty index after volume loss.
@@ -171,6 +188,9 @@ class Recovery:
             ):
                 raise Conflict("Missing recovery state. Open the original catalog first")
             self._verify(c)
+            quota = c.scalar(sa.select(policy.c.quota).where(policy.c.space == self.space))
+            if quota is not None:
+                self.publish_quota(quota)
             for table in KINDS:
                 name = table.c.id if table is history else table.c.path
                 self.mark(c, table, sa.select(name).where(table.c.space == self.space))
@@ -179,6 +199,11 @@ class Recovery:
             spaces.update()
             .where(spaces.c.space == self.space)
             .values(version=4 if self.db.encrypted else 3, backend=self.db.backend)
+        )
+
+    def publish_quota(self, limit: int | None) -> None:
+        self.tree.write_record(
+            "_mcs/operations/v1/quota", encode({"namespace": self.space, "limit_bytes": limit})
         )
 
     def mark(
@@ -448,6 +473,7 @@ class Recovery:
                         key=rec.key,
                         checksum=ref.index,
                         published=True,
+                        lazy=True,
                     )
                 )
             elif previous != ref.index:
@@ -627,6 +653,9 @@ class Recovery:
                     if c.scalar(exists):
                         return
                     spool.seek(0)
+                    c.execute(
+                        cloud_indexes.update().where(self._index_scope(rec.key)).values(lazy=False)
+                    )
                     records = iter(lambda: spool.read(_RANGE_RECORD.size), b"")
                     index = (
                         Block(offset, length, digest.hex())

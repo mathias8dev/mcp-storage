@@ -27,6 +27,7 @@ from .model import (
     Page,
     Permission,
     QuotaExceeded,
+    UploadPolicy,
     logical,
     metadata_json,
     namespace_name,
@@ -166,6 +167,8 @@ class Storage:
         return self._objects if rec.info.remote else self._local
 
     def close(self) -> None:
+        if hasattr(self, "backups"):
+            self.backups.close()
         self._pool.close()
         self._db.engine.dispose()
 
@@ -186,10 +189,16 @@ class Storage:
             return self._db.lookup(c, path)
 
     def _verify_record(
-        self, rec: Record, *, reconcile: bool = False, generation: str | None = None
+        self,
+        rec: Record,
+        *,
+        reconcile: bool = False,
+        generation: str | None = None,
+        payload_verified: bool = False,
     ) -> None:
         # Never hold a SQL writer lock while streaming a large original.
-        self._provider(rec).verify(rec)
+        if not payload_verified:
+            self._provider(rec).verify(rec)
         # Another writer may have committed between payload verification and
         # publication. Only an authorized worker can help drain its outbox.
         if reconcile:
@@ -233,10 +242,21 @@ class Storage:
             self._db.changed(c, files, path)
             return self._db.lookup(c, path).info
 
-    def append(self, path: str, data: bytes, expected_sha256: str) -> FileInfo:
-        """Append bytes, retaining the previous revision and detecting concurrent edits."""
+    def append(
+        self,
+        path: str,
+        data: bytes,
+        expected_sha256: str,
+        policy: UploadPolicy = UploadPolicy.VERSIONED,
+    ) -> FileInfo:
+        """Append under the chosen retention policy and detect concurrent edits."""
         self._require(Permission.READ, Permission.WRITE, Permission.DELETE)
-        rec = self._record(path)
+        policy = UploadPolicy(policy)
+        if policy == UploadPolicy.CREATE_ONLY:
+            raise Conflict("Create-only cannot append to an existing file")
+        with self._db.locked() as c:
+            rec = self._db.lookup(c, logical(path))
+            generation = self._db.generation(c, path)
         if rec.info.sha256 != expected_sha256:
             raise Conflict("File changed before append")
         with tempfile.TemporaryFile(dir=self._root) as source:
@@ -244,11 +264,20 @@ class Storage:
                 write(source, chunk, self._root)
             write(source, data, self._root)
             source.seek(0)
-            return self.save(path, source, replace_sha256=expected_sha256)
+            return self._save(
+                path,
+                source,
+                Compression.AUTO,
+                expected_sha256,
+                None,
+                generation=generation,
+                skip_unchanged=policy == UploadPolicy.SKIP_UNCHANGED,
+                latest_only=policy == UploadPolicy.LATEST_ONLY,
+            )
 
     def read_text(self, path: str) -> str:
-        """Read a complete UTF-8 document up to 256 KiB."""
-        info, raw = self.read_chunk(path, offset=0, length=262144)
+        """Read a complete UTF-8 document within the configured inline budget."""
+        info, raw = self.read_chunk(path, offset=0, length=self._inline_transfer_bytes)
         if info.size > len(raw):
             raise Invalid("Text too large, use chunked download")
         try:
@@ -256,12 +285,21 @@ class Storage:
         except UnicodeDecodeError:
             raise Invalid("Not a UTF-8 file") from None
 
-    def write_text(self, path: str, text: str, expected_sha256: str | None = None) -> FileInfo:
+    def write_text(
+        self,
+        path: str,
+        text: str,
+        expected_sha256: str | None = None,
+        policy: UploadPolicy = UploadPolicy.VERSIONED,
+    ) -> FileInfo:
         """Create UTF-8 text or replace the matching prior revision."""
         data = text.encode()
-        if len(data) > 262144:
-            raise Invalid("Use the transfer API for text above 256 KiB")
-        return self.save(path, data, replace_sha256=expected_sha256)
+        policy = UploadPolicy(policy)
+        if len(data) > self._inline_transfer_bytes:
+            raise Invalid("Use the transfer API for text above the inline budget")
+        if expected_sha256 is not None:
+            return self.update(path, data, expected_sha256, policy=policy)
+        return self.save(path, data)
 
     def list_files(
         self,
@@ -287,6 +325,42 @@ class Storage:
         """Create a file, or replace it atomically if its previous digest still matches."""
         return self._save(path, source, compression, replace_sha256, None)
 
+    def _prune_verified(self, rec: Record, generation: str | None) -> None:
+        self._require(Permission.READ, Permission.WRITE, Permission.DELETE)
+        with self._db.transaction() as c:
+            self._confirm(c, rec)
+            if generation is None or self._db.generation(c, rec.info.path) != generation:
+                raise Conflict("Destination changed before version retention")
+            control.get().check()
+            self._db.prune_versions(c, rec.lineage, rec.info.sha256)
+
+    def update(
+        self,
+        path: str,
+        data: bytes,
+        expected_sha256: str,
+        compression: Compression = Compression.AUTO,
+        policy: UploadPolicy = UploadPolicy.VERSIONED,
+    ) -> FileInfo:
+        """Replace an existing revision subject to its digest and a destination fence."""
+        policy = UploadPolicy(policy)
+        if policy == UploadPolicy.CREATE_ONLY:
+            raise Conflict("Create-only cannot update an existing file")
+        self._require(Permission.READ, Permission.WRITE)
+        with self._db.locked() as c:
+            self._destination(c, path, expected_sha256)
+            generation = self._db.generation(c, path)
+        return self._save(
+            path,
+            data,
+            compression,
+            expected_sha256,
+            None,
+            generation=generation,
+            skip_unchanged=policy == UploadPolicy.SKIP_UNCHANGED,
+            latest_only=policy == UploadPolicy.LATEST_ONLY,
+        )
+
     def _save(
         self,
         path: str,
@@ -300,10 +374,14 @@ class Storage:
         generation: str | None = None,
         work: Path | None = None,
         source_index: list[Block] | None = None,
+        skip_unchanged: bool = False,
+        latest_only: bool = False,
     ) -> FileInfo:
         self._require(Permission.WRITE)
         if replace_sha256 is not None:
-            self._require(Permission.DELETE, Permission.READ)
+            self._require(Permission.READ)
+            if not skip_unchanged:
+                self._require(Permission.DELETE)
         logical(path)
         policy = Compression(compression)
         remote = self._remote_writes
@@ -313,6 +391,8 @@ class Storage:
             else prepare(source, self._root, self._pool) as prepared
         ):
             digest, size = prepared.digest, prepared.size
+            if skip_unchanged and replace_sha256 is not None and digest != replace_sha256:
+                raise Conflict("Different content at destination")
             ctx = control.get()
             ctx.check()
             if ctx.prepared:
@@ -339,7 +419,7 @@ class Storage:
             # Never keep the writer lock while reading parts or verifying remote content.
             if existing is not None:
                 prepared.verify()
-                if self._db.recovery:
+                if self._db.recovery or skip_unchanged:
                     info = FileInfo(
                         path,
                         digest,
@@ -347,9 +427,10 @@ class Storage:
                         existing.stored_size,
                         Codec(existing.codec),
                         False,
-                        remote=True,
+                        remote=existing.remote,
                     )
-                    self._objects.verify(Record(info, existing.key, encryption=envelope))
+                    rec = Record(info, existing.key, encryption=envelope)
+                    self._provider(rec).verify(rec)
                 self._pool.reused(size)
             elif isinstance(prepared, Reserved):
                 rec = Record(
@@ -396,6 +477,8 @@ class Storage:
                     if current is None or current.key != existing.key:
                         raise Conflict("Shared object changed during verification")
                 result = self._link(c, path, digest, replace_sha256)
+                if transfer_id:
+                    self.transfers._published(c, transfer_id, path)
                 if job_id:
                     c.execute(
                         job_commits.insert().values(
@@ -404,7 +487,13 @@ class Storage:
                             revision=self._db.write_token(c, self._db.lookup(c, path)),
                         )
                     )
-                return result
+                if latest_only:
+                    published = self._db.lookup(c, path)
+                    published_generation = self._db.generation(c, path)
+        if latest_only:
+            self._verify_record(published, generation=published_generation)
+            self._prune_verified(published, published_generation)
+        return result
 
     def _upload(
         self,
