@@ -5,12 +5,13 @@ import hashlib
 import json
 import logging
 import os
+import re
 import stat
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from itertools import islice
+from itertools import batched, islice
 from pathlib import Path
 from threading import Event, Lock
 from typing import TYPE_CHECKING, Any, Protocol
@@ -21,13 +22,15 @@ import sqlalchemy as sa
 from .adaptive import Interrupted, control
 from .catalog import Record
 from .cloud_tree import MAX_RECORD, checked_hex, decode, encode
-from .jobs import Direction, Job, JobState
+from .jobs import Direction, Job, JobState, UploadOrigin
 from .model import (
     Compression,
     Conflict,
+    IntegrityError,
     Invalid,
     Missing,
     Permission,
+    StorageError,
     UploadPolicy,
     logical,
     page_size,
@@ -180,16 +183,13 @@ class Backups:
     def _prefix(provider: str) -> str:
         return "_mcs/operations/v1/watches/" + hashlib.sha256(provider.encode()).hexdigest() + "/"
 
-    def _publish_watch(self, row: WorkRow, *, remove: bool = False) -> None:
+    def _stage_watch(self, db: WorkDB, row: WorkRow, *, remove: bool = False) -> str | None:
         recovery = self.s._db.recovery
         opts = json.loads(row["options"])
         provider = opts.get("provider") or opts.get("mount")
         if not recovery or not provider:
-            return
+            return None
         key = self._prefix(provider) + checked_hex(row["id"], 32)
-        if remove:
-            recovery.tree.op.delete(key)
-            return
         raw = encode(
             dict(
                 namespace=self.s._space,
@@ -201,13 +201,76 @@ class Backups:
         )
         if len(raw) > MAX_RECORD:
             raise Invalid("Watch configuration exceeds recovery record size")
-        recovery.tree.write_record(key, raw)
+        db.execute(
+            """INSERT INTO watch_publications(address,payload) VALUES(?,?)
+                      ON CONFLICT(address) DO UPDATE SET payload=excluded.payload""",
+            (key, None if remove else raw.decode()),
+        )
+
+        return key
+
+    def _flush_watches(self, address: str | None = None) -> None:
+        recovery = self.s._db.recovery
+        if not recovery:
+            return
+        if address is None:
+            with self._db() as db:
+                if not db.execute("SELECT 1 FROM watch_publications LIMIT 1").fetchone():
+                    return
+        cursor = ""
+        while True:
+            control.get().check()
+            # A user operation must confirm its own write. Background replay
+            # visits each pending address at most once per pass.
+            with self._db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if address:
+                    row = db.execute(
+                        "SELECT address,payload FROM watch_publications WHERE address=?", (address,)
+                    ).fetchone()
+                else:
+                    row = db.execute(
+                        "SELECT address,payload FROM watch_publications WHERE address>? ORDER BY address LIMIT 1",
+                        (cursor,),
+                    ).fetchone()
+                if not row:
+                    return
+                cursor, payload = row
+                try:
+                    if payload is None:
+                        recovery.tree.delete_operation(cursor)
+                    else:
+                        recovery.tree.publish_operation(cursor, payload.encode())
+                except Interrupted:
+                    raise
+                except Exception:
+                    if address:
+                        raise StorageError(
+                            "Local watch change committed. Cloud publication pending"
+                        ) from None
+                    continue
+                db.execute("DELETE FROM watch_publications WHERE address=?", (cursor,))
+                if address:
+                    return
+
+    def _require_published(self, db: WorkDB, watch: str, opts: dict[str, Any]) -> None:
+        provider = opts.get("provider") or opts.get("mount")
+        if (
+            provider
+            and self.s._db.recovery
+            and db.execute(
+                "SELECT 1 FROM watch_publications WHERE address=?",
+                (self._prefix(provider) + watch,),
+            ).fetchone()
+        ):
+            raise StorageError("Cloud watch publication pending")
 
     def _restore_watches(self, provider: str) -> None:
         recovery = self.s._db.recovery
         if not recovery:
             return
         self.s._require(Permission.DELETE)
+        self._flush_watches()
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             if db.execute(
@@ -215,6 +278,10 @@ class Backups:
             ).fetchone():
                 return
             prefix = self._prefix(provider)
+            if db.execute(
+                "SELECT 1 FROM watch_publications WHERE address LIKE ? LIMIT 1", (prefix + "%",)
+            ).fetchone():
+                raise StorageError("Cloud watch publication pending")
             for entry in recovery.tree.op.list(prefix, recursive=True):
                 if entry.path.endswith("/"):
                     continue
@@ -247,6 +314,13 @@ class Backups:
                           VALUES(?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
                     (key, source, "", destination, json.dumps(opts)),
                 )
+            for ids in batched(recovery.tree.required_ids(prefix), 128):
+                placeholders = ",".join("?" for _ in ids)
+                count = db.execute(
+                    f"SELECT COUNT(*) FROM watches WHERE id IN ({placeholders})", ids
+                ).fetchone()
+                if not count or count[0] != len(ids):
+                    raise IntegrityError("Missing watch configuration")
             db.execute("INSERT INTO recovered_sources(provider) VALUES(?)", (provider,))
 
     def _provider(self, opts: dict[str, Any]) -> WatchSource | None:
@@ -426,18 +500,22 @@ class Backups:
             opts.update(mount=mount, relative=relative)
         self._validate(opts)
         opts["exclude"] = list(exclude)
+        self._flush_watches()
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             prior = self._overlap(db, source, destination, opts, root_id)
             if prior:
+                self._require_published(db, prior, opts)
                 return prior
             key = uuid4().hex
             db.execute(
                 "INSERT INTO watches(id,source,root_id,destination,options) VALUES(?,?,?,?,?)",
                 (key, source, root_id, destination, json.dumps(opts)),
             )
-            self._publish_watch(self._get(db, key))
-            return key
+            address = self._stage_watch(db, self._get(db, key))
+        if address:
+            self._flush_watches(address)
+        return key
 
     def list_watches(self, *, after: str = "", limit: int = 100) -> list[WatchStatus]:
         """Page through watches by ID. Physical host paths stay private."""
@@ -555,7 +633,9 @@ class Backups:
             db.execute("DELETE FROM scan_dirs WHERE watch=?", (watch,))
             db.execute("DELETE FROM scan_entries WHERE watch=?", (watch,))
             db.execute("DELETE FROM scan_issues WHERE watch=?", (watch,))
-            self._publish_watch(self._get(db, watch))
+            address = self._stage_watch(db, self._get(db, watch))
+        if address:
+            self._flush_watches(address)
         return self.status(watch)
 
     def unwatch(self, watch: str) -> None:
@@ -563,13 +643,15 @@ class Backups:
         self.s._require(Permission.DELETE)
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            self._publish_watch(self._get(db, watch), remove=True)
+            address = self._stage_watch(db, self._get(db, watch), remove=True)
             db.execute("DELETE FROM scan_issues WHERE watch=?", (watch,))
             db.execute("DELETE FROM watches WHERE id=?", (watch,))
             db.execute("DELETE FROM scan_dirs WHERE watch=?", (watch,))
             db.execute("DELETE FROM scan_entries WHERE watch=?", (watch,))
             db.execute("DELETE FROM release_attempts WHERE watch=?", (watch,))
             db.execute("DELETE FROM links WHERE watch=?", (watch,))
+        if address:
+            self._flush_watches(address)
 
     def _folder(self, path: str) -> None:
         catalog = self.s._db
@@ -617,7 +699,7 @@ class Backups:
         previous = ""
         if link:
             db.execute(
-                "UPDATE links SET pass=? WHERE watch=? AND relative=?",
+                "UPDATE links SET pass=?, released=CASE WHEN released=2 THEN 0 ELSE released END WHERE watch=? AND relative=?",
                 (w["pass"], w["id"], relative),
             )
             changed_policy = (
@@ -649,11 +731,15 @@ class Backups:
             else:
                 baseline = current.revision()
                 if previous:
-                    if not current.matches_link(previous):
+                    if current.info.archived or not self.s._db.watch_owner(
+                        c, current, w["id"], previous
+                    ):
                         self._issue(db, w["id"], relative)
                         return
                     if link and link["stamp"] == stamp and link["state"] == JobState.DONE:
                         return
+                elif not current.info.archived and self.s._db.watch_owner(c, current, w["id"]):
+                    previous = current.link()
                 elif policy != UploadPolicy.CREATE_ONLY:
                     # An unowned destination may only be adopted with identical bytes.
                     policy = UploadPolicy.SKIP_UNCHANGED
@@ -679,6 +765,8 @@ class Backups:
             generation,
             provider=provider,
         )
+        if provider:
+            self.s.jobs._add_origin(db, ident, UploadOrigin(local, stamp, time.time_ns()))
         if link:
             db.execute(
                 "DELETE FROM release_attempts WHERE watch=? AND job=?", (w["id"], link["id"])
@@ -726,7 +814,9 @@ class Backups:
                     except Missing:
                         pass
                     else:
-                        if not rec.matches_link(revision):
+                        if not rec.matches_link(revision) or not catalog.watch_owner(
+                            c, rec, w["id"], revision
+                        ):
                             raise Conflict("Remote source link no longer matches")
                         self._check_root(w)
                         if self._exists(w, row["relative"]):
@@ -738,7 +828,11 @@ class Backups:
                     "DELETE FROM release_attempts WHERE watch=? AND job=?", (w["id"], row["id"])
                 )
             else:
-                db.execute("UPDATE links SET pass=? WHERE job=?", (w["pass"], row["id"]))
+                # Absences observed while mirroring is off must not become
+                # deletion events when a user enables the policy later.
+                db.execute(
+                    "UPDATE links SET pass=?, released=2 WHERE job=?", (w["pass"], row["id"])
+                )
         return len(rows) <= limit
 
     def _check_root(self, w: WorkRow) -> None:
@@ -822,6 +916,7 @@ class Backups:
             opts = json.loads(w["options"])
             if opts.get("paused"):
                 return True
+            self._require_published(db, watch, opts)
             if not w["scanning"]:
                 if not force and w["next_at"] > work_clock(db, time.time):
                     return True
@@ -902,7 +997,9 @@ class Backups:
         name = entry.name
         relative = f"{folder}/{name}" if folder else name
         patterns = options["exclude"]
-        if _matches(relative, patterns) or name.startswith(".mcs-release-"):
+        if _matches(relative, patterns) or (
+            entry.directory and re.fullmatch(r"\.mcs-release-[a-z0-9_]{8}", name)
+        ):
             return
         try:
             if "/" in name:
@@ -970,6 +1067,7 @@ class Backups:
     def _check_release_link(self, watch: str, job: str) -> None:
         with self._db() as db:
             opts = json.loads(self._get(db, watch)["options"])
+            self._require_published(db, watch, opts)
             row = db.execute(
                 "SELECT relative FROM links WHERE watch=? AND job=? AND released=0",
                 (watch, job),
@@ -981,6 +1079,34 @@ class Backups:
                 or _excluded(row["relative"], opts["exclude"])
             ):
                 raise Conflict("Backup link changed during release")
+
+    def record_release(self, source: RangeSource) -> None:
+        """Fence host-approved releases before removal, including other destinations watching the same revision."""
+        self._mark_release(source, True)
+
+    def withdraw_release(self, source: RangeSource) -> None:
+        """Undo an intent only after the host confirms the original revision still exists."""
+        self._mark_release(source, False)
+
+    def _mark_release(self, source: RangeSource, released: bool) -> None:
+        self.s._require(Permission.MANAGE, Permission.READ, Permission.DELETE)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if released and db.execute("SELECT 1 FROM watch_publications LIMIT 1").fetchone():
+                raise Conflict("Watch publication pending")
+            db.execute(
+                """UPDATE links SET released=? WHERE released=? AND job IN
+                         (SELECT id FROM jobs WHERE provider=? AND local=? AND direction='upload'
+                          AND stamp=? AND size=?)""",
+                (
+                    int(released),
+                    int(not released),
+                    source.provider,
+                    source.locator,
+                    source.revision,
+                    source.size,
+                ),
+            )
 
     def _release_link(self, watch: str, row: WorkRow, marker: str | None) -> None:
         source = Path(row["local"])
@@ -995,7 +1121,7 @@ class Backups:
             if not rec.matches_link(row["revision"]) or rec.info.sha256 != row["digest"]:
                 raise Conflict("Remote destination changed before release")
             self._check_root(w)
-            with self.s.lifecycle._release_guard(rec, marker):
+            with self.s.lifecycle._release_guard(rec, marker, watch=(watch, row["revision"])):
                 self._check_release_link(watch, row["id"])
                 provider.release(
                     RangeSource(row["provider"], row["local"], row["stamp"], row["size"]),
@@ -1017,11 +1143,28 @@ class Backups:
                 self._check_release_link(watch, row["id"])
 
             self.s.lifecycle._release(
-                row["path"], source, rec.info.sha256, marker, before_release=check
+                row["path"],
+                source,
+                rec.info.sha256,
+                marker,
+                before_release=check,
+                watch=(watch, row["revision"]),
             )
         with self._db() as db:
             db.execute("UPDATE links SET released=1 WHERE job=?", (row["id"],))
             db.execute("DELETE FROM release_attempts WHERE watch=? AND job=?", (watch, row["id"]))
+
+    def has_errors(self) -> bool:
+        """Summarize discovery, publication and transfer failures without listing host paths."""
+        with self._db() as db:
+            return bool(
+                db.execute("""SELECT 1 WHERE
+                EXISTS(SELECT 1 FROM watch_publications) OR
+                EXISTS(SELECT 1 FROM watches WHERE error IS NOT NULL) OR
+                EXISTS(SELECT 1 FROM scan_issues) OR
+                EXISTS(SELECT 1 FROM links l JOIN jobs j ON j.id=l.job
+                  WHERE j.state IN ('failed','waiting','cancelled'))""").fetchone()
+            )
 
     def run_pending(self, *, limit: int = 100, timeout: float | None = None) -> list[Job]:
         """Run discovery, the shared transfer queue (including standalone jobs) and release."""
@@ -1033,6 +1176,7 @@ class Backups:
         """Advance watches independently when a continuous transfer worker is running."""
         self.s._require(Permission.DELETE)
         page_size(limit)
+        self._flush_watches()
         with self._db() as db:
             watches = [
                 r[0]

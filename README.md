@@ -117,7 +117,7 @@ Call `storage_watch_folder` with these arguments to back up new revisions automa
 ```
 
 - A source of `""` selects the registered root. Use `provider` when more than one exists.
-- Use `storage_list_watches(after="",limit=100)` and `storage_watch_status(watch)` to check the configuration, scan generation, job counts, pause state and errors.
+- Use `storage_list_watches(after="",limit=100)` and `storage_watch_status(watch)` to check the configuration, scan generation, job counts, pause state and errors. After resuming a watch, wait for a newer generation than at pause, `scanning=false` and `next_at>0`. A previously completed job can appear before the new scan begins.
 - Change `policy`, `interval_seconds`, `exclude`, `delete_remote` or `release_local` with `storage_update_watch(watch,...)`. Existing transfers retain their original policy. `storage_pause_watch` suspends discovery and cleanup. `storage_resume_watch` makes the next scan due. `storage_unwatch` removes the registration.
 - `storage_scan_watch(watch,limit=100,force=false)` advances one discovery page. Repeat while false. True can mean complete, paused or not due. Uploads run separately. `storage_run_pending_watches` also pumps the shared transfer queue, including independent jobs.
 - A continuous host can run `store.jobs.run_worker(stop)` in a dedicated thread and schedule `store.backups.tick()` independently. Otherwise call `store.backups.run_pending()` on a timer.
@@ -237,6 +237,22 @@ Register the same provider after cold recovery, check the source tree and resume
 the paused watches explicitly. Physical host directories, open transfer parts,
 credentials, temporary shares, cleanup queues and caches stay outside recovery.
 
+A quota change and its pending publication are committed together. After a
+provider error, keep the catalog and reopen it with management access. The SDK
+also publishes an existing local limit on upgrade when its remote record is
+missing. A different remote limit requires reconciliation. Never use a stale
+catalog to replace the current one. Logical watch changes replay on provider
+registration and worker ticks. A manual scan cannot apply an unconfirmed change.
+A failed publication leaves that watch pending while other watches can advance.
+The explorer submits only settings edited in the open form.
+
+Each new quota, portable watch or job receipt also writes a small presence marker
+under `_mcs/required/v1/`. Keep both prefixes together. During cold recovery a
+missing required quota blocks startup, a missing watch blocks registration of
+that provider, and a missing receipt marks history unhealthy. Older records
+without markers remain readable. Losing both a record and its marker cannot
+be distinguished from a record that was never published.
+
 To keep completed transfer receipts across volume loss, call
 `store.jobs.enable_history("productions")` before starting workers on every
 host sharing the queue. Each success publishes one small record under
@@ -248,7 +264,17 @@ enqueuing an upload to retrieve the latest successful receipt with
 A receipt describes a past operation. Verify the current destination and source
 before releasing the original. Active jobs, partial downloads and upload sessions
 need their original working volume. Re-scan recovered watches after reviewing
-their roots and retention settings.
+their roots and retention settings. An unreadable receipt leaves valid jobs
+available and sets `history=false` in `admin.health()`. Repair the damaged
+record and call `enable_history` again. Network failures still propagate.
+
+A restore receiver can implement `published() -> bool` to resolve a lost commit
+reply before cancellation. Verify the final file and its expected digest.
+A complete staging file alone must return false. If the result is unknown,
+raise an error and retry reconciliation. A receiver without this check must
+support replay of an uncertain commit. After a confirmed commit, a retry of the
+history write never publishes the file a second time.
+
 Use `EncryptionPolicy.from_env()` for an optional host keyring. Set either
 `MCP_STORAGE_KEYRING` or `MCP_STORAGE_KEYRING_FILE` with a JSON document containing
 an `active` version name and a `keys` mapping from names to base64-encoded
@@ -388,8 +414,11 @@ relying on a repaired backup.
 
 **Releasing local files** is explicit. With recovery enabled, `lifecycle.evict`
 and `store.lifecycle.release_source(path, original, expected_sha256=digest)`
-check the whole mapping tree and the selected payload before removal. They do
-not reread unrelated payloads. Eviction removes a hydrated replica. Releasing
+check the whole mapping tree, quota and stored length of every referenced
+object. A missing object elsewhere would prevent strict reconstruction. The
+SDK reads the selected payload to verify its digest. Batch releases amortize
+the inventory cost. `admin.payload_present(path, digest)` only checks the
+catalog digest and provider size. It cannot authorize deletion. Eviction removes a hydrated replica. Releasing
 a source requires READ, MANAGE and DELETE, an active cloud revision and a
 single-link regular file outside the SDK root. Stop writers and use a private
 directory. The SDK checks the digest and file identity, then isolates the name
@@ -509,7 +538,10 @@ if store.jobs.status(job.id).state == JobState.DONE:
 
 Use existing parent directories and unused destinations. Queue uploads use the
 same storage tier as `save`. The runner needs manage, read and write permissions.
-`list_jobs(limit=100, after=last_id)` pages through retained jobs. Use
+`list_jobs(limit=100, after=last_id)` pages through retained jobs. Pass
+`recent_first=True` for reverse insertion order and keep the same order across
+pages. Imported receipts use import order. Provider restores report their
+logical `destination`. Physical host paths stay private. Use
 `cancel(id)` for cooperative cancellation and `retry(id)` to requeue a waiting,
 cancelled or failed job. A changed input or unexpected destination revision
 fails safely. Queue workers renew a 60-second lease. A native upload lease can
@@ -517,7 +549,11 @@ defer a restart by up to ten minutes. The queue prioritizes partially confirmed
 transfers and alternates between resumed, new and delayed work. Transient failures and resource deferrals remain scheduled with backoff.
 Conflicts, bad input and failed integrity checks surface as terminal errors.
 Jobs report attempts, counted failures and the exception class. The
-transfer queue itself never deletes the original source.
+transfer queue itself never deletes the original source. After a verified
+commit, cancellation lets pending publication finish. A host that creates
+temporary snapshots can register `jobs.register_snapshot_cleanup(callback)`.
+Explicit `jobs.discard_work(id)` then removes the host snapshot of a stopped
+job. Cancellation alone leaves that snapshot available for a retry.
 
 During retries the host reuses a digest for an unchanged regular file and
 retains a checksummed block index plus any compressed representation in
@@ -624,16 +660,32 @@ stop = Event()
   `delete_remote=True` moves only matching linked files to the catalog trash
   after a completed scan and a second absence check. Empty remote directories
   remain. Excluded files and files released by the watch never count as local
-  deletion requests. Explicit `release_local=True` instead removes verified local originals
+  deletion requests. Enabling mirroring does not retroactively delete files
+  already recorded as absent. Hosts releasing provider files separately must
+  call `backups.record_release(source)` before removal and use
+  `lifecycle.release_verified` to guard the removal itself. Explicit `release_local=True` instead removes verified local originals
   on a recovery-enabled cloud store. These options are mutually exclusive.
   Use private, stable source directories. Stop writers before releasing files.
 - For manual batches use `lifecycle.evict_many(paths)` or
   `lifecycle.release_sources([(path, original, digest), ...])`. The items share
   a single tree check. Each file gets its own revision and payload checks. A failure stops the batch and leaves earlier releases in effect.
 
+After cold recovery, a watch can update its own previously bound file even
+when the source changed before the first scan. An independent replacement
+clears ownership. If an older record has no binding, the watch can adopt
+identical content when its policy permits. Metadata edits survive subsequent
+watch updates. Editors can pass the previous attributes as
+`expected_metadata` to `set_metadata` in addition to the digest to avoid
+overwriting a concurrent edit. The explorer uses both checks.
+
 ### Capacity and recovery
 
 1. Set `quota_bytes` at initialization or change it with `store.admin.set_quota`. The persisted quota covers retained unique originals, including history and trash, plus open reservations. Staging, database overhead, pinned copies, sharing exports, physical versions awaiting collection and caches can consume additional space. `store.admin.stats()` separates logical bytes from retained objects, replicas, exports and queued cleanup.
+   A duplicate of an already retained digest needs no second payload reservation.
+   The upload still has to match its declared size and SHA-256. A distinct new
+   revision needs room until verification even under `latest_only`. New SQLite
+   catalogs reclaim freed pages at commit. Existing databases retain their
+   page-reuse policy to avoid an unexpected full rewrite on upgrade.
 2. Set `cache_bytes` for a disposable local LRU cache. The default is zero. Partial reads and files above 512 MiB or the cache budget bypass this cache. Use `clear_cache()` for local eviction.
 3. Run `store.admin.cleanup()` periodically, or wrap the host's run loop in `with store.admin.periodic_cleanup(interval_seconds=300):`. The context starts a worker and stops it on exit. Each pass collects bounded batches. Unreferenced objects have a one-hour grace period, abandoned stages expire after 24 hours and expired shares are collected separately. Failed deletes stay queued. Schedule long transfers and reads within those windows. Configure incomplete multipart cleanup and account for provider-side version retention.
 4. Versions and trash are retained indefinitely unless explicitly purged or `retention_days` is set. Age-based pruning requires delete and manage. The SDK does not start background work by itself.

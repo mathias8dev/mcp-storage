@@ -31,6 +31,7 @@ from .model import (
     logical,
     metadata_json,
     namespace_name,
+    validate_quota,
 )
 from .payload import (
     BLOCK,
@@ -86,10 +87,9 @@ class Storage:
         self._space = namespace_name(namespace)
         self._root = Path(root).resolve()
         self._root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if (quota_bytes is not None and quota_bytes < 0) or (
-            retention_days is not None and retention_days < 1
-        ):
-            raise Invalid("Invalid quota or retention")
+        validate_quota(quota_bytes)
+        if retention_days is not None and retention_days < 1:
+            raise Invalid("Invalid retention")
         if shared_job_group is not None:
             namespace_name(shared_job_group)
             if not database_url:
@@ -227,13 +227,22 @@ class Storage:
             return False
         return True
 
-    def set_metadata(self, path: str, metadata: dict[str, str], expected_sha256: str) -> FileInfo:
+    def set_metadata(
+        self,
+        path: str,
+        metadata: dict[str, str],
+        expected_sha256: str,
+        *,
+        expected_metadata: dict[str, str] | None = None,
+    ) -> FileInfo:
         """Replace application-defined string attributes on the specified file."""
         self._require(Permission.READ, Permission.WRITE)
         with self._db.transaction() as c:
             rec = self._db.lookup(c, path)
             if rec.info.sha256 != expected_sha256:
                 raise Conflict("Content changed before metadata update")
+            if expected_metadata is not None and expected_metadata != rec.info.metadata:
+                raise Conflict("Metadata changed before update")
             c.execute(
                 files.update()
                 .where(self._db.scoped, files.c.path == path)
@@ -361,6 +370,16 @@ class Storage:
             latest_only=policy == UploadPolicy.LATEST_ONLY,
         )
 
+    def _commit_upload(self, c: sa.Connection, rec: Record, job_id: str, watch: str | None) -> None:
+        """Bind the owner and retain a fence until publication and retention finish."""
+        if watch:
+            self._db.bind_watch(c, rec, watch)
+        c.execute(
+            job_commits.insert().values(
+                space=self._space, id=job_id, revision=self._db.write_token(c, rec)
+            )
+        )
+
     def _save(
         self,
         path: str,
@@ -370,6 +389,7 @@ class Storage:
         transfer_id: str | None,
         *,
         job_id: str | None = None,
+        watch: str | None = None,
         baseline: Record | None = None,
         generation: str | None = None,
         work: Path | None = None,
@@ -480,13 +500,7 @@ class Storage:
                 if transfer_id:
                     self.transfers._published(c, transfer_id, path)
                 if job_id:
-                    c.execute(
-                        job_commits.insert().values(
-                            space=self._space,
-                            id=job_id,
-                            revision=self._db.write_token(c, self._db.lookup(c, path)),
-                        )
-                    )
+                    self._commit_upload(c, self._db.lookup(c, path), job_id, watch)
                 if latest_only:
                     published = self._db.lookup(c, path)
                     published_generation = self._db.generation(c, path)
@@ -601,7 +615,9 @@ class Storage:
             self._db.retain(c, current, False)
             self._db.changed(c, files, path)
             c.execute(
-                files.update().where(self._db.scoped, files.c.path == path).values(digest=digest)
+                files.update()
+                .where(self._db.scoped, files.c.path == path)
+                .values(digest=digest, watch_token=None)
             )
             return self._db.lookup(c, path).info
         return self._db.attach(c, path, digest).info
@@ -677,7 +693,9 @@ class Storage:
             self._db.lookup(c, path)
             self._db.check_slot(c, destination)
             c.execute(
-                files.update().where(self._db.scoped, files.c.path == path).values(path=destination)
+                files.update()
+                .where(self._db.scoped, files.c.path == path)
+                .values(path=destination, watch_token=None)
             )
             self._db.changed(c, files, path, destination)
             return self._db.lookup(c, destination).info

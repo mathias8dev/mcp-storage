@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
 import { catalogConnection, type FileManagerConnection, type Source } from "./connection";
 import { errorMessage } from "./details";
@@ -27,7 +27,7 @@ const watch = z.object({
 });
 const job = z.object({
   id: z.string(), path: z.string(), state: z.string(), error: z.string().nullable(),
-  confirmed: z.number(), size: z.number(), direction: z.string(),
+  confirmed: z.number(), size: z.number(), direction: z.string(), destination:z.string().nullish(),
 });
 const blank = { id: "", provider: "", source: "", destination: "", policy: "versioned", interval_seconds: 300,
   exclude: [] as string[], delete_remote: false, release_local: false };
@@ -42,17 +42,48 @@ export function Operations({ source, manager, file, refresh }: {
   const restore = manager.copies.find(copy => copy.destination === source.id)?.restore_tool;
   const [watches, setWatches] = useState<z.infer<typeof watch>[]>([]);
   const [jobs, setJobs] = useState<z.infer<typeof job>[]>([]);
+  const [pollError, setPollError] = useState("");
+  const pollDelay = useRef(1500);
   const [form, set] = useState(blank);
+  const initialWatch = useRef<z.infer<typeof watch> | undefined>(undefined);
   const [busy, setBusy] = useState(false);
   const [error, fail] = useState("");
   const [output, show] = useState("");
   const [confirm, ask] = useState<{label: string; run: () => void}>();
+  const [editing, setEditing] = useState<StoredFile>();
+  const [visible, setVisible] = useState(false);
   const [metadata, setMetadata] = useState("");
   const [destination, setDestination] = useState("");
   const [quota, setQuota] = useState("");
   const canEdit = form.id ? has("update_watch") : has("watch_folder");
   const diagnostics = ["stats", "get_quota", "health", "transfer_diagnostics", "backup_status"].filter(has);
   const actions = ["verify_integrity", "hydrate_file", "evict_file", "offload_file", "compress_file"].filter(has);
+  useEffect(()=>{
+    if (!visible || busy || !api.actions.has("job_status")) return;
+    const active=jobs.filter(item=>["queued","waiting","running"].includes(item.state));
+    if (!active.length) return;
+    const controller=new AbortController();
+    const timer = setTimeout(async () => {
+      const updated = new Map<string, z.infer<typeof job>>();
+      let issue = "";
+      for (const item of active) {
+        if (controller.signal.aborted) return;
+        try {
+          const value = await api.call("job_status", {ident: item.id}, controller.signal);
+          const next = job.parse(value);
+          if (next.id !== item.id) throw new Error("Unexpected transfer identifier");
+          updated.set(item.id, next);
+        } catch (e) {
+          issue = errorMessage(e);
+        }
+      }
+      if (controller.signal.aborted) return;
+      pollDelay.current = issue ? Math.min(30000, pollDelay.current * 2) : 1500;
+      setPollError(issue);
+      setJobs(list => list.map(item => updated.get(item.id) ?? item));
+    }, pollDelay.current);
+    return ()=>{clearTimeout(timer);controller.abort();};
+  },[visible,busy,jobs,api]);
   if (!has("list_watches") && !has("list_jobs") && !diagnostics.length &&
     !(file && (restore || actions.length || has("set_metadata")))) return null;
 
@@ -64,8 +95,10 @@ export function Operations({ source, manager, file, refresh }: {
     }
     if (kind === "jobs" && has("list_jobs")) {
       const current = more ? jobs : [];
-      const data = await api.call("list_jobs", { after: current.at(-1)?.id, limit: 25 });
+      const data = await api.call("list_jobs", { recent_first:true, after: current.at(-1)?.id, limit: 25 });
       setJobs([...current, ...z.object({result: z.array(job)}).parse(data).result]);
+      setPollError("");
+      pollDelay.current = 1500;
     }
   }
   async function update(fn?: () => Promise<unknown>) {
@@ -89,17 +122,32 @@ export function Operations({ source, manager, file, refresh }: {
   function save() {
     const {id, provider, source: folder, destination: target, ...options} = form;
     const args = { ...options, exclude: options.exclude.filter(Boolean) };
+    // Send only intentional edits. A background refresh or a second client
+    // may already have changed the other settings since Edit was clicked.
+    const original = initialWatch.current;
+    const edits = id && original?.id === id
+      ? Object.fromEntries(Object.entries(args).filter(([key, value]) =>
+          JSON.stringify(value) !== JSON.stringify(original[key as keyof typeof args])))
+      : args;
+    if (id && !Object.keys(edits).length) {
+      set(blank);
+      void update();
+      return;
+    }
     action(id ? "Change watch policy" : "Watch folder", async () => {
       const result = await api.call(id ? "update_watch" : "watch_folder",
-        id ? { watch: id, ...args } : { source: folder, destination: target, ...(provider ? {provider} : {}), ...args });
+        id ? { watch: id, ...edits } : { source: folder, destination: target, ...(provider ? {provider} : {}), ...args });
       set(blank);
       return result;
-    }, options.delete_remote || options.release_local || options.policy === "latest_only");
+    }, edits.delete_remote === true || edits.release_local === true || edits.policy === "latest_only");
   }
   const buttons = (item: z.infer<typeof watch>) => <>
-    {has("update_watch") && <button onClick={() => set({ ...blank, id:item.id, provider:item.provider ?? "", source:item.source ?? "",
+    {has("update_watch") && <button onClick={() => {
+      initialWatch.current = item;
+      set({ ...blank, id:item.id, provider:item.provider ?? "", source:item.source ?? "",
       destination:item.destination, policy:item.policy, interval_seconds:item.interval_seconds, exclude:item.exclude,
-      release_local:item.release_local, delete_remote:item.delete_remote })}>Edit</button>}
+      release_local:item.release_local, delete_remote:item.delete_remote });
+    }}>Edit</button>}
     {["scan_watch", item.paused ? "resume_watch" : "pause_watch", "unwatch"].filter(has).map(name =>
       <button key={name} disabled={item.paused && name === "scan_watch"} onClick={() =>
         action(name.replaceAll("_"," "), () => api.call(name, name === "scan_watch"
@@ -110,10 +158,11 @@ export function Operations({ source, manager, file, refresh }: {
   </>;
   return <>
     <button onClick={() => {
+      setVisible(true); setEditing(file);
       setDestination(file?.path ?? ""); setMetadata(JSON.stringify(file?.metadata ?? {}));
       ask(undefined); show(""); dialog.current?.showModal(); void update();
     }}>Storage</button>
-    <dialog className="storage-panel" aria-label="Storage controls" ref={dialog} onKeyDown={e => e.stopPropagation()}>
+    <dialog className="storage-panel" aria-label="Storage controls" ref={dialog} onClose={()=>setVisible(false)} onKeyDown={e => e.stopPropagation()}>
       <header className="actions"><h2>Storage</h2>
         <button disabled={busy} onClick={() => void update()}>Refresh</button>
         <button onClick={() => dialog.current?.close()}>Close</button>
@@ -142,11 +191,16 @@ export function Operations({ source, manager, file, refresh }: {
           <div className="actions">{actions.map(name => <button key={name} onClick={() => action(
             name.replaceAll("_"," "), () => api.call(name,{path:file.path}),name!=="verify_integrity"
           )}>{name.replaceAll("_"," ")}</button>)}</div>
-          {has("set_metadata") && <div className="actions">
+          {has("set_metadata") && editing && editing.path===file.path && <div className="actions">
             <label>Metadata (JSON)<input value={metadata} onChange={e=>setMetadata(e.target.value)}/></label>
-            <button onClick={() => void update(() => api.call("set_metadata", {
-              path:file.path, metadata:JSON.parse(metadata), expected_sha256:file.sha256,
-            }))}>Save metadata</button>
+            <button onClick={() => void update(async () => {
+              const next=JSON.parse(metadata);
+              const result=await api.call("set_metadata", {
+                path:editing.path, metadata:next, expected_sha256:editing.sha256, expected_metadata:editing.metadata,
+              });
+              setEditing({...editing,metadata:next});
+              return result;
+            })}>Save metadata</button>
           </div>}
         </section>}
         {has("list_watches") && <><h3>Watched folders</h3>
@@ -177,11 +231,14 @@ export function Operations({ source, manager, file, refresh }: {
           {form.id && <button onClick={()=>set(blank)}>Cancel edit</button>}</div>
         </section>}
         {has("list_jobs") && <><h3>Transfers</h3>
-          {jobs.map(item => <article key={item.id}><strong>{item.path}</strong>
+          {pollError && <p role="alert" className="error">{pollError} · Retrying status…</p>}
+          {jobs.map(item => <article key={item.id}><strong>{item.path}{item.destination && " → "+item.destination}</strong>
             <p>{item.direction} · {item.state} {item.error}</p>
             <progress max={Math.max(item.size,1)} value={item.confirmed}/>
             {has("retry_job") && ["failed","cancelled","waiting"].includes(item.state) &&
               <button onClick={()=>void update(()=>api.call("retry_job",{ident:item.id}))}>Retry</button>}
+            {has("discard_job_work") && ["failed","cancelled"].includes(item.state) &&
+              <button onClick={()=>action("Discard staged work and resumable data",()=>api.call("discard_job_work",{ident:item.id}),true)}>Discard work</button>}
             {has("cancel_job") && ["queued","waiting","running"].includes(item.state) &&
               <button onClick={()=>action("Cancel transfer",()=>api.call("cancel_job",{ident:item.id}),true)}>Cancel transfer</button>}
           </article>)}

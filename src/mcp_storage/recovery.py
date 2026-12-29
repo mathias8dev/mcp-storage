@@ -38,10 +38,12 @@ from .schema import (
     folders,
     history,
     policy,
+    quota_pending,
     recovery_state,
     references,
 )
 
+_QUOTA = "_mcs/operations/v1/quota"
 _RANGE_RECORD = struct.Struct(">QI32s")
 
 
@@ -60,6 +62,7 @@ class Reference:
     created: int = 0
     removed: bool = False
     index: str | None = None
+    watch_token: str | None = None
 
     @classmethod
     def parse(cls, tree: CloudTree, key: str, raw: bytes) -> "Reference":
@@ -102,7 +105,14 @@ class Reference:
             rec = Record(info, blob, lineage, envelope)
             index = checked_hex(row["index"]) if "index" in row else None
             if kind != Kind.HISTORY:
-                return cls(kind, name, path, rec, index=index)
+                return cls(
+                    kind,
+                    name,
+                    path,
+                    rec,
+                    index=index,
+                    watch_token=checked_hex(row["watch_token"]) if "watch_token" in row else None,
+                )
             if (
                 type(row["created"]) is not int
                 or not 0 <= row["created"] < 2**63
@@ -149,9 +159,41 @@ class Recovery:
                 self._initialize(c, remote)
             elif local.checksum is not None and not self.pending(c) and local.checksum != remote:
                 raise Conflict("Cloud and catalog differ. Rebuild into an empty catalog")
+            if local and local.checksum != local.ownership_checksum:
+                self._reconcile_ownership(c)
+                c.execute(
+                    recovery_state.update()
+                    .where(self.state)
+                    .values(ownership_checksum=local.checksum)
+                )
+            if not self._quota_pending(c) and not self.quota_matches(c):
+                if self.objects.op.exists(_QUOTA):
+                    raise Conflict("Cloud and catalog quotas differ. Rebuild into an empty catalog")
+                if not manage:
+                    raise Forbidden("Quota migration requires management access")
+                self.stage_quota(c)
             self.db.recovery = self
         with self.db.locked() as c:
             self.flush(c)
+
+    def _reconcile_ownership(self, c: sa.Connection) -> None:
+        # A writer predating watch ownership can update the cloud fingerprint
+        # while leaving an unknown column untouched in the warm SQL catalog.
+        # Remove only tokens proven absent in that exact committed projection.
+        query = self.query(files).where(files.c.watch_token != "", ~references.c.dirty)
+        for rows in c.execute(query.execution_options(yield_per=200)).mappings().partitions(200):
+            stale = []
+            for row in rows:
+                item = self.describe(files, row)
+                del item["watch_token"]
+                if hashlib.sha256(encode(item)).hexdigest() == row["fingerprint"]:
+                    stale.append(row["name"])
+            if stale:
+                c.execute(
+                    files.update()
+                    .where(files.c.space == self.space, files.c.path.in_(stale))
+                    .values(watch_token=None)
+                )
 
     def _initialize(self, c: sa.Connection, remote: str | None) -> None:
         occupied = any(
@@ -162,7 +204,7 @@ class Recovery:
             if occupied:
                 raise Conflict("Refusing to merge independent catalogs")
             self._rebuild(c, remote)
-            key = "_mcs/operations/v1/quota"
+            key = _QUOTA
             if self.objects.op.exists(key):
                 saved = decode(self.tree.read(key))
                 quota = saved.get("limit_bytes")
@@ -178,6 +220,8 @@ class Recovery:
                 if quota is not None and state.used > quota:
                     raise Conflict("Recovered quota excludes retained data")
                 c.execute(policy.update().where(policy.c.space == self.space).values(quota=quota))
+            elif self.tree.operation_required(key):
+                raise IntegrityError("Missing recovery quota")
         else:
             # A bare UUID cannot identify the original filename. Do not silently
             # replace an existing namespace with an empty index after volume loss.
@@ -188,23 +232,54 @@ class Recovery:
             ):
                 raise Conflict("Missing recovery state. Open the original catalog first")
             self._verify(c)
-            quota = c.scalar(sa.select(policy.c.quota).where(policy.c.space == self.space))
-            if quota is not None:
-                self.publish_quota(quota)
             for table in KINDS:
                 name = table.c.id if table is history else table.c.path
                 self.mark(c, table, sa.select(name).where(table.c.space == self.space))
-        c.execute(recovery_state.insert().values(space=self.space, checksum=remote))
+        c.execute(
+            recovery_state.insert().values(
+                space=self.space, checksum=remote, ownership_checksum=remote
+            )
+        )
         c.execute(
             spaces.update()
             .where(spaces.c.space == self.space)
             .values(version=4 if self.db.encrypted else 3, backend=self.db.backend)
         )
 
-    def publish_quota(self, limit: int | None) -> None:
-        self.tree.write_record(
-            "_mcs/operations/v1/quota", encode({"namespace": self.space, "limit_bytes": limit})
-        )
+    def stage_quota(self, c: sa.Connection) -> None:
+        insert = postgresql.insert if self.db.pg else sqlite.insert
+        c.execute(insert(quota_pending).values(space=self.space).on_conflict_do_nothing())
+
+    def _quota_pending(self, c: sa.Connection) -> bool:
+        return bool(c.scalar(sa.select(sa.exists().where(quota_pending.c.space == self.space))))
+
+    def _quota_record(self, c: sa.Connection) -> bytes:
+        limit = c.scalar(sa.select(policy.c.quota).where(policy.c.space == self.space))
+        return encode({"namespace": self.space, "limit_bytes": limit})
+
+    def quota_matches(self, c: sa.Connection) -> bool:
+        expected = self._quota_record(c)
+        if not self.objects.op.exists(_QUOTA):
+            return expected == encode(
+                {"namespace": self.space, "limit_bytes": None}
+            ) and not self.tree.operation_required(_QUOTA)
+        try:
+            return self.tree.read(_QUOTA) == expected
+        except (IntegrityError, opendal.exceptions.NotFound):
+            return False
+
+    def repair_missing_quota(self, c: sa.Connection) -> bool:
+        if self.objects.op.exists(_QUOTA):
+            return False
+        control.get().check()
+        self.tree.publish_operation(_QUOTA, self._quota_record(c), if_not_exists=True)
+        return self.quota_matches(c)
+
+    def publish_quota(self, c: sa.Connection) -> None:
+        self.tree.publish_operation(_QUOTA, self._quota_record(c))
+        if not self.quota_matches(c):
+            raise IntegrityError("Quota publication pending")
+        c.execute(quota_pending.delete().where(quota_pending.c.space == self.space))
 
     def mark(
         self, c: sa.Connection, table: sa.Table, names: tuple[str, ...] | sa.Select[Any]
@@ -245,7 +320,14 @@ class Recovery:
             )
 
     def pending(self, c: sa.Connection) -> bool:
-        return bool(c.scalar(sa.select(sa.exists().where(self.scope, references.c.dirty))))
+        return bool(
+            c.scalar(
+                sa.select(
+                    sa.exists().where(self.scope, references.c.dirty)
+                    | sa.exists().where(quota_pending.c.space == self.space)
+                )
+            )
+        )
 
     def query(self, table: sa.Table) -> sa.Select[Any]:
         name = table.c.id if table is history else table.c.path
@@ -296,6 +378,8 @@ class Recovery:
     def describe(table: sa.Table, row: sa.RowMapping) -> dict[str, Any]:
         kind = KINDS[table]
         item = {col.name: row[col.name] for col in table.c if col.name != "generation"}
+        if table is files and item["watch_token"] in (None, ""):
+            del item["watch_token"]
         item["kind"] = kind
         if table is not folders:
             if not row["remote"]:
@@ -340,9 +424,13 @@ class Recovery:
 
     def flush(self, c: sa.Connection) -> None:
         old = c.scalar(sa.select(recovery_state.c.checksum).where(self.state))
-        if old is not None and not self.pending(c):
-            return
         try:
+            if old is not None and not c.scalar(
+                sa.select(sa.exists().where(self.scope, references.c.dirty))
+            ):
+                if self._quota_pending(c):
+                    self.publish_quota(c)
+                return
             with tempfile.TemporaryFile(dir=self.work_dir) as batch:
                 new = self._prepare(c, batch, old)
                 actual = self.tree.current()
@@ -350,7 +438,13 @@ class Recovery:
                     self.tree.publish(batch, new)
                 elif actual != new:
                     raise Conflict("Remote recovery tree diverged from the local catalog")
-                c.execute(recovery_state.update().where(self.state).values(checksum=new))
+                c.execute(
+                    recovery_state.update()
+                    .where(self.state)
+                    .values(checksum=new, ownership_checksum=new)
+                )
+                if self._quota_pending(c):
+                    self.publish_quota(c)
         except StorageError:
             raise
         except TRANSIENT:
@@ -391,6 +485,8 @@ class Recovery:
             for key, raw in self.tree.records():
                 Reference.parse(self.tree, key, raw)
                 checksum ^= int(hashlib.sha256(raw).hexdigest(), 16)
+            with self.db.engine.connect() as c:
+                self._inventory(c)
             if f"{checksum:064x}" != expected or self.tree.current(repair=False) != expected:
                 raise IntegrityError("Incomplete or corrupt cloud recovery tree")
 
@@ -415,6 +511,13 @@ class Recovery:
         if f"{checksum:064x}" != expected:
             raise IntegrityError("Incomplete or corrupt cloud recovery tree")
 
+        self._inventory(c)
+        if self.tree.current(repair=False) != expected:
+            raise Conflict("Cloud tree changed during recovery")
+
+    def _inventory(self, c: sa.Connection) -> None:
+        """Strict rebuild needs every retained object, including history and trash."""
+
         def check(row: sa.RowMapping) -> tuple[None, int]:
             try:
                 if self.objects.op.stat(row["key"]).content_length != row["stored_size"]:
@@ -431,8 +534,6 @@ class Recovery:
         with c.execute(inventory) as rows:
             for _ in self.objects.pool.map(rows.mappings(), check, ordered=False):
                 pass
-        if self.tree.current(repair=False) != expected:
-            raise Conflict("Cloud tree changed during recovery")
 
     def insert(self, c: sa.Connection, ref: Reference, *, local: bool = False) -> bool:
         """Insert a validated mapping and report whether it introduced a distinct blob."""
@@ -494,7 +595,9 @@ class Recovery:
             )
         else:
             self.db.check_slot(c, ref.path)
-            c.execute(files.insert().values(**values))
+            c.execute(
+                files.insert().values(**values, watch_token=None if local else ref.watch_token)
+            )
         return existing is None
 
     def reindex(self, c: sa.Connection, rec: Record) -> None:

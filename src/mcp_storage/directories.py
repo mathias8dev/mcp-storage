@@ -113,7 +113,9 @@ class Directories:
             else:
                 self.db.vacate(c, sa.select(files.c.path).where(scope))
                 a = c.execute(
-                    files.update().where(scope).values(path=moved, generation=uuid4().hex)
+                    files.update()
+                    .where(scope)
+                    .values(path=moved, watch_token=None, generation=uuid4().hex)
                 ).rowcount
                 b = c.execute(folders.update().where(dirs).values(path=subdir)).rowcount
             if a + b == 0:
@@ -216,7 +218,7 @@ class Directories:
                             c, dest, item.sha256, item.archived, meta=metadata_json(item.metadata)
                         )
                     else:
-                        c.execute(target.values(path=dest))
+                        c.execute(target.values(path=dest, watch_token=None))
                         self.db.changed(c, files, change.path, dest)
                 elif op == Operation.TRASH:
                     self.s.versions._trash(c, current)

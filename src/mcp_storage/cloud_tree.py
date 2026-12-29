@@ -104,6 +104,35 @@ class CloudTree:
         else:
             self.op.write(key, raw, content_type="application/json", **conditions)
 
+    @staticmethod
+    def _required_prefix(prefix: str) -> str:
+        return "_mcs/required/v1/" + hashlib.sha256(prefix.encode()).hexdigest() + "/"
+
+    def _marker(self, key: str) -> str:
+        folder, _, name = key.rpartition("/")
+        return self._required_prefix(folder + "/") + name + ".ref"
+
+    def operation_required(self, key: str) -> bool:
+        return self.op.exists(self._marker(key))
+
+    def publish_operation(self, key: str, raw: bytes, **conditions: Any) -> None:
+        # Legacy scopes have no inventory. Record presence separately so a
+        # lost object is distinguishable from a scope that was never enabled.
+        self.write_record(key, raw, **conditions)
+        self.write_record(self._marker(key), b"1")
+
+    def delete_operation(self, key: str) -> None:
+        self.op.delete(key)
+        self.op.delete(self._marker(key))
+
+    def required_ids(self, prefix: str) -> Iterator[str]:
+        root = self._required_prefix(prefix)
+        for entry in self.op.list(root, recursive=True):
+            if not entry.path.endswith("/"):
+                if not entry.path.endswith(".ref"):
+                    raise IntegrityError("Invalid operation inventory")
+                yield checked_hex(entry.path.removeprefix(root)[:-4], 32)
+
     def stored_stream_size(self, size: int) -> int:
         return self.cipher.stream_size(size) if self.cipher else size
 

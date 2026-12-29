@@ -36,6 +36,7 @@ _ACTIONS = frozenset(
         "job_status",
         "retry_job",
         "cancel_job",
+        "discard_job_work",
         "stats",
         "health",
         "transfer_diagnostics",
@@ -262,6 +263,7 @@ def register_file_manager(
             raise ToolError("File browsing is unavailable for this registration")
         return {
             "title": title,
+            **({"reopen_tool": opener} if len(available) < len(locations) else {}),
             "sources": locations,
             "copies": [
                 {

@@ -28,9 +28,17 @@ function TransferQueue({ client, dir, refresh, bindDrop, input }: {
   const [job, setJob] = useState<{ name: string; message: string; progress?: UploadProgress }>();
   const [error, setError] = useState("");
 
-  async function send(files: File[]) {
-    if (!files.length || controller.current) return;
+  const [pendingFiles, setPendingFiles] = useState<File[]>();
+  const locked = running || !!pendingFiles;
+  useEffect(() => { setPendingFiles(undefined); }, [dir]);
+
+  async function send(files: File[], approved = false) {
+    if (!files.length || controller.current || (pendingFiles && !approved)) return;
     if (resume && files.length !== 1) { setError("Choose one file to resume a transfer"); return; }
+    if (!resume && policy === "latest_only" && !approved) {
+      setPendingFiles(files);
+      return;
+    }
     const task = new AbortController();
     controller.current = task;
     setRunning(true);
@@ -84,15 +92,20 @@ function TransferQueue({ client, dir, refresh, bindDrop, input }: {
         event.currentTarget.value = "";
         void send(files);
       }} />
-      <button className="primary" disabled={running} onClick={() => input.current?.click()}>{resume ? "Choose original" : "Upload"}</button>
-      {client.has("transfer_status") && <button className="text-button" disabled={running} aria-expanded={showResume} onClick={() => {
+      <button className="primary" disabled={locked} onClick={() => input.current?.click()}>{resume ? "Choose original" : "Upload"}</button>
+      {client.has("transfer_status") && <button className="text-button" disabled={locked} aria-expanded={showResume} onClick={() => {
         setResume(showResume ? "" : job?.progress?.id ?? "");
         setShowResume(!showResume);
       }}>Resume</button>}
-      {!resume && <PolicySelect value={policy} change={setPolicy} disabled={running}/>}
-      {client.has("sign_upload_part") && !resume && <label className="check"><input type="checkbox" checked={direct} disabled={running} onChange={e => setDirect(e.currentTarget.checked)} /> Direct to cloud</label>}
+      {!resume && <PolicySelect value={policy} change={setPolicy} disabled={locked}/>}
+      {client.has("sign_upload_part") && !resume && <label className="check"><input type="checkbox" checked={direct} disabled={locked} onChange={e => setDirect(e.currentTarget.checked)} /> Direct to cloud</label>}
     </div>
-    {showResume && <label className="field resume">Upload ID<input value={resume} placeholder="Paste an upload ID" onChange={e => setResume(e.currentTarget.value.trim())} disabled={running} /></label>}
+    {pendingFiles && <div role="alert">
+      <p>After verification, older versions of {pendingFiles.length} selected file(s) will be removed from {dir}.</p>
+      <button onClick={()=>{setPendingFiles(undefined);void send(pendingFiles,true);}}>Confirm latest only</button>
+      <button onClick={()=>setPendingFiles(undefined)}>Cancel</button>
+    </div>}
+    {showResume && <label className="field resume">Upload ID<input value={resume} placeholder="Paste an upload ID" onChange={e => setResume(e.currentTarget.value.trim())} disabled={locked} /></label>}
     {job && <div className="transfer-card" role="status">
       <strong className="ellipsis">{job.name}</strong>
       <span className="muted">{error ? "Transfer interrupted" : job.message}</span>
@@ -568,6 +581,7 @@ function Locations({ manager, clients, error, setError }: {
   const currentPath = useFinder(state => state.currentPath);
   const [unavailable, setUnavailable] = useState<Source>();
   const paths = useRef(new Map<string, string>());
+  const [availability, setAvailability] = useState("");
   const current = manager.sources.find(source => source.id === currentId)!;
 
   useEffect(() => { paths.current.set(currentId, currentPath); }, [currentId, currentPath]);
@@ -584,6 +598,7 @@ function Locations({ manager, clients, error, setError }: {
   }
 
   function choose(source: Source) {
+    setAvailability("");
     if (!source.available) setUnavailable(source);
     else if (source.id !== currentId) void navigate(source.id, paths.current.get(source.id) ?? "/");
     else setUnavailable(undefined);
@@ -603,6 +618,14 @@ function Locations({ manager, clients, error, setError }: {
       {unavailable ? <main className="main">
         <h2>{unavailable.label} storage unavailable</h2>
         {unavailable.kind === "catalog" && <p className="muted">{unavailable.unavailable}</p>}
+        {manager.reopen && <button disabled={availability==="Checking…"} onClick={async()=>{
+          setAvailability("Checking…");
+          try {
+            await manager.reopen?.();
+            setAvailability("Still unavailable");
+          } catch(e) { setAvailability(errorMessage(e)); }
+        }}>Check availability</button>}
+        {availability && <p role="status">{availability}</p>}
       </main> : <Browser key={currentId} source={current} client={clients.get(currentId)}
         manager={manager} openFolder={(id, path) => { void navigate(id, path); }}
         error={error} setError={setError} />}

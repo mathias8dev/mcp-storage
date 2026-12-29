@@ -9,12 +9,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import opendal
 import sqlalchemy as sa
 
 from .adaptive import Diagnostics
 from .audit import AuditItem, Auditor, AuditPage
 from .catalog import blobs, files, garbage
-from .model import Conflict, Invalid, Permission, logical, page_size
+from .model import Conflict, Invalid, Permission, logical, page_size, validate_quota
 from .schema import history, policy, reservation_bytes, shares, transfers
 
 if TYPE_CHECKING:
@@ -91,8 +92,7 @@ class Administration:
     def set_quota(self, limit_bytes: int | None) -> Quota:
         """Configure the namespace quota atomically. None removes the ceiling."""
         self.s._require(Permission.MANAGE)
-        if limit_bytes is not None and not 0 <= limit_bytes < 2**63:
-            raise Invalid("Invalid byte limit")
+        validate_quota(limit_bytes)
         with self.db.transaction() as c:
             current = self._quota(c)
             if (
@@ -100,9 +100,11 @@ class Administration:
                 and current.used_bytes + current.reserved_bytes > limit_bytes
             ):
                 raise Conflict("Quota would exclude already retained or reserved data")
+            if self.db.recovery and not self.db.recovery.quota_matches(c):
+                raise Conflict("Cloud and catalog quotas differ")
             c.execute(policy.update().where(policy.c.space == self.space).values(quota=limit_bytes))
             if self.db.recovery:
-                self.db.recovery.publish_quota(limit_bytes)
+                self.db.recovery.stage_quota(c)
             return self._quota(c)
 
     def stats(self) -> Stats:
@@ -200,6 +202,19 @@ class Administration:
         """Group duplicate live names by SHA-256. The group key is the digest."""
         return self._groups(files.c.digest, "", cursor, limit, True)
 
+    def payload_present(self, path: str, expected_sha256: str) -> bool:
+        """Check provider presence and stored length. Use verify before removal."""
+        self.s._require(Permission.READ, Permission.MANAGE)
+        rec = self.s._record(path)
+        if rec.info.sha256 != expected_sha256:
+            return False
+        try:
+            return bool(
+                self.s._provider(rec).op.stat(rec.key).content_length == rec.info.stored_size
+            )
+        except opendal.exceptions.NotFound:
+            return False
+
     def verify(self, path: str) -> dict[str, str]:
         """Read the entire authoritative object and verify its original SHA-256."""
         self.s._require(Permission.MANAGE, Permission.READ)
@@ -227,7 +242,12 @@ class Administration:
         self.s._require(Permission.MANAGE)
         self.quota()
         self.s._objects.op.exists("health-probe")
-        return {"catalog": True, "provider": True, "cloud": self.s.cloud}
+        health = {"catalog": True, "provider": True, "cloud": self.s.cloud}
+        if self.s.allows(Permission.READ, Permission.WRITE) and self.s.backups.has_errors():
+            health["watches"] = False
+        if not self.s.jobs._history_ok():
+            health["history"] = False
+        return health
 
     @contextmanager
     def periodic_cleanup(self, interval_seconds: int = 300, limit: int = 100) -> Iterator[None]:

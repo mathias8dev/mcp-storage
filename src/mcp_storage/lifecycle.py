@@ -82,7 +82,9 @@ class Lifecycle:
         return rec.info
 
     @contextmanager
-    def _release_guard(self, rec: Record, checked: str | None = None) -> Iterator[None]:
+    def _release_guard(
+        self, rec: Record, checked: str | None = None, *, watch: tuple[str, str] | None = None
+    ) -> Iterator[None]:
         s = self.s
         recovery = s._db.recovery
         if recovery:
@@ -98,6 +100,10 @@ class Lifecycle:
             s._confirm(c, rec)
             if recovery and recovery.checkpoint(c) != marker:
                 raise Conflict("Cloud tree changed during verification")
+            if recovery and not recovery.quota_matches(c):
+                raise IntegrityError("Unconfirmed recovery quota")
+            if watch is not None and not s._db.watch_owner(c, rec, *watch):
+                raise Conflict("Watch no longer owns the destination")
             control.get().check()
             yield
 
@@ -250,6 +256,7 @@ class Lifecycle:
         checked: str | None,
         *,
         before_release: Callable[[Record, os.stat_result], None] | None = None,
+        watch: tuple[str, str] | None = None,
     ) -> FileInfo:
         """Release one explicitly selected host file after checking both copies."""
         s = self.s
@@ -273,7 +280,7 @@ class Lifecycle:
                 or hashlib.file_digest(src, "sha256").hexdigest() != expected_sha256
             ):
                 raise Conflict("Source contents differ from backup")
-            with self._release_guard(rec, checked):
+            with self._release_guard(rec, checked, watch=watch):
                 if before_release:
                     before_release(rec, info)
                 if identity(source.lstat()) != identity(info) or identity(

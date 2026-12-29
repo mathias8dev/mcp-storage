@@ -14,6 +14,7 @@ const entry = z.object({
 });
 const listing = z.object({
   entries: entry.array(),
+  revision: z.string().optional(),
   total: z.number().int().nonnegative(),
   next_offset: z.number().int().nonnegative(),
 });
@@ -30,10 +31,10 @@ function logicalPath(path: string) {
 export function createFileAdapter(source: FileSource, connection: Connection): FileSystemAdapter {
   return {
     async list(path, opts) {
-      const offset = Number(opts?.cursor ?? 0);
+      const [offset,revision]: [number,string?] = opts?.cursor ? JSON.parse(opts.cursor) : [0];
       const directory = logicalPath(path);
       const data = listing.parse(await connection.call(source.list_tool, {
-        path: directory, offset, limit: 100,
+        path: directory, offset, limit: 100, ...(revision ? {revision} : {}),
       }, opts?.signal));
       if (data.next_offset < data.total && data.next_offset <= offset) {
         throw new Error("File listing could not advance");
@@ -50,7 +51,7 @@ export function createFileAdapter(source: FileSource, connection: Connection): F
             meta: { type: item.type },
           };
         }),
-        cursor: data.next_offset < data.total ? String(data.next_offset) : undefined,
+        cursor: data.next_offset < data.total ? JSON.stringify([data.next_offset,data.revision]) : undefined,
       };
     },
   };

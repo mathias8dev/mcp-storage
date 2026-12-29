@@ -160,6 +160,11 @@ def metadata_json(values: dict[str, str]) -> str:
     return encoded
 
 
+def validate_quota(limit: int | None) -> None:
+    if limit is not None and (type(limit) is not int or not 0 <= limit < 2**63):
+        raise Invalid("Invalid byte limit")
+
+
 def page_size(limit: int) -> int:
     if not 1 <= limit <= 500:
         raise Invalid("Page size must be 1–500")

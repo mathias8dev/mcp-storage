@@ -13,7 +13,7 @@ import anyio
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from pydantic import Field
+from pydantic import Field, Strict
 
 from .audit import AuditItem
 from .backup import Snapshots, list_snapshots, restore_snapshot, snapshot, verify_recovery
@@ -57,6 +57,9 @@ def strict_tool(server: FastMCP, name: str) -> None:
         raise Invalid("Tool registration failed")
     model = tool.fn_metadata.arg_model
     model.model_config["extra"] = "forbid"
+    for field in model.model_fields.values():
+        if field.annotation in (bool, bool | None, int, int | None):
+            field.metadata.append(Strict())
     model.model_rebuild(force=True)
     tool.parameters = model.model_json_schema(by_alias=True)
 
@@ -270,7 +273,7 @@ def register_storage_tools(
         r,
         m,
         read=True,
-        description="Page through durable transfer jobs by ID.",
+        description="Page by ID or newest local submission first. Use the last returned ID as after.",
     )
     add(group, "retry_job", jobs.retry, r, m, description="Requeue an interrupted transfer job.")
     add(
@@ -390,7 +393,10 @@ def register_storage_tools(
         w,
         m,
         read=True,
-        description="Read the status of a watch registered by the host.",
+        description=(
+            "Read scan status and cumulative linked job counts. After resume, wait for a "
+            "generation newer than at pause, scanning=false and next_at>0. Check error and jobs."
+        ),
     )
     add(group, "scan_watch", watches.scan, r, w, d, m, destructive=True, external=storage.cloud)
     add(group, "unwatch", watches.unwatch, r, w, d, m, destructive=True)

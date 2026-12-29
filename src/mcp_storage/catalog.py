@@ -68,6 +68,7 @@ files = sa.Table(
     sa.Column("digest", sa.String(64), nullable=False),
     sa.Column("lineage", sa.String(32), nullable=False),
     sa.Column("generation", sa.String(32), nullable=True),
+    sa.Column("watch_token", sa.String(64)),
     sa.Column("meta", sa.Text, nullable=False),
     sa.Column("archived", sa.Boolean, nullable=False),
     sa.ForeignKeyConstraint(["space", "digest"], ["mcs_blobs.space", "mcs_blobs.digest"]),
@@ -91,6 +92,10 @@ class Record:
     key: str
     lineage: str = ""
     encryption: WrappedKey | None = None
+
+    def watch_token(self, watch: str) -> str:
+        data = (watch, self.info.path, self.lineage, self.info.sha256)
+        return hashlib.sha256(json.dumps(data).encode()).hexdigest()
 
     def link(self) -> str:
         # A logical association survives recompression, key rotation and hydration.
@@ -135,8 +140,15 @@ def upgrade(c: Connection, pg: bool) -> None:
         c.exec_driver_sql(
             "ALTER TABLE mcs_cloud_indexes ADD COLUMN lazy BOOLEAN NOT NULL DEFAULT FALSE"
         )
+    if "ownership_checksum" not in {
+        col["name"] for col in sa.inspect(c).get_columns(v2.recovery_state.name)
+    }:
+        c.exec_driver_sql(
+            "ALTER TABLE mcs_recovery_state ADD COLUMN ownership_checksum VARCHAR(64)"
+        )
     upload_cols = {col["name"] for col in sa.inspect(c).get_columns(v2.transfers.name)}
     for colname, definition in (
+        ("deduplicated", "BOOLEAN NOT NULL DEFAULT FALSE"),
         ("policy", "VARCHAR(16) NOT NULL DEFAULT 'create_only'"),
         ("expected_sha256", "VARCHAR(64)"),
         ("generation", "VARCHAR(32)"),
@@ -144,6 +156,10 @@ def upgrade(c: Connection, pg: bool) -> None:
         if colname not in upload_cols:
             c.exec_driver_sql(f"ALTER TABLE mcs_transfers ADD COLUMN {colname} {definition}")
     present = {col["name"] for col in sa.inspect(c).get_columns(files.name)}
+    if "watch_token" not in present:
+        # Empty string marks pre-ownership rows without rewriting the table.
+        # Subsequent content changes explicitly clear ownership to NULL.
+        c.exec_driver_sql("ALTER TABLE mcs_files ADD COLUMN watch_token VARCHAR(64) DEFAULT ''")
     if "generation" not in present:
         c.exec_driver_sql("ALTER TABLE mcs_files ADD COLUMN generation VARCHAR(32)")
     if "lineage" in present:
@@ -200,6 +216,10 @@ class Catalog:
             if self.pg:
                 c.execute(sa.text("SELECT pg_advisory_xact_lock(318705020)"))
             else:
+                # FULL returns freed inline transfer pages on commit. Do not
+                # rebuild an existing multi-GiB catalog just to change this mode.
+                if not c.exec_driver_sql("PRAGMA page_count").scalar_one():
+                    c.exec_driver_sql("PRAGMA auto_vacuum=FULL")
                 c.exec_driver_sql("PRAGMA foreign_keys=ON")
                 c.exec_driver_sql("BEGIN IMMEDIATE")
             schema.create_all(c)
@@ -240,16 +260,16 @@ class Catalog:
             elif quota is not None and current.quota != quota:
                 raise Conflict("Configured quota differs from persisted quota")
         self.scoped = files.c.space == space
+        self._payload_columns = (
+            blobs.c.key,
+            blobs.c.remote,
+            blobs.c.codec,
+            blobs.c.size,
+            blobs.c.stored_size,
+            v2.crypto_objects.c.envelope.label("encryption"),
+        )
         self.joined = (
-            sa.select(
-                files,
-                blobs.c.key,
-                blobs.c.remote,
-                blobs.c.codec,
-                blobs.c.size,
-                blobs.c.stored_size,
-                v2.crypto_objects.c.envelope.label("encryption"),
-            )
+            sa.select(files, *self._payload_columns)
             .select_from(files.join(blobs).outerjoin(v2.crypto_objects, self.crypto_join))
             .where(self.scoped)
         )
@@ -539,6 +559,26 @@ class Catalog:
         self.changed(c, files, rec.info.path)
         self.erase_lineage(c, rec.lineage, rec.info.sha256)
 
+    def watch_owner(self, c: Connection, rec: Record, watch: str, prior: str | None = None) -> bool:
+        token = c.scalar(
+            sa.select(files.c.watch_token).where(self.scoped, files.c.path == rec.info.path)
+        )
+        if token == "" and prior:
+            # 0.8.0 retained a signed-off link only in its local job queue.
+            return rec.matches_link(prior)
+        return bool(token == rec.watch_token(watch))
+
+    def bind_watch(self, c: Connection, rec: Record, watch: str) -> None:
+        path = rec.info.path
+        if not self.watch_owner(c, rec, watch):
+            c.execute(
+                files.update()
+                .where(self.scoped, files.c.path == path)
+                .values(watch_token=rec.watch_token(watch))
+            )
+            if self.recovery:
+                self.recovery.mark(c, files, (path,))
+
     def page(
         self, directory: str, query: str | None, archived: bool, cursor: str | None, limit: int
     ) -> Page:
@@ -582,12 +622,30 @@ class Catalog:
         )
         # One statement keeps page membership and metadata in the same snapshot.
         sub = names.subquery()
-        entries = self.joined.subquery()
-        stmt = (
-            sa.select(sub.c.item, entries)
-            .select_from(sub.outerjoin(entries, sub.c.item == entries.c.path))
-            .order_by(sub.c.item)
-        )
+        # A stale estimate after bulk ingestion can make PostgreSQL repeat
+        # the full metadata join for each page entry. Correlate a bounded
+        # primary-key lookup with each name in the page instead.
+        if self.pg:
+            entry = (
+                sa.select(files)
+                .where(self.scoped, files.c.path == sub.c.item, ~sub.c.item.endswith("/"))
+                .correlate(sub)
+                .limit(1)
+                .lateral()
+            )
+            stmt = sa.select(sub.c.item, entry, *self._payload_columns).select_from(
+                sub.outerjoin(entry, sa.true())
+                .outerjoin(
+                    blobs, (entry.c.space == blobs.c.space) & (entry.c.digest == blobs.c.digest)
+                )
+                .outerjoin(v2.crypto_objects, self.crypto_join)
+            )
+        else:
+            entries = self.joined.subquery()
+            stmt = sa.select(sub.c.item, entries).select_from(
+                sub.outerjoin(entries, sub.c.item == entries.c.path)
+            )
+        stmt = stmt.order_by(sub.c.item)
         with self.engine.connect() as c:
             rows = c.execute(stmt).mappings().all()
         group = rows[:limit]

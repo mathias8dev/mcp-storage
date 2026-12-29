@@ -112,6 +112,8 @@ class Auditor:
                 matches = False
         with r.db.locked() as c:
             self._stable(r, c, marker)
+            if matches and not r.quota_matches(c):
+                matches = repair and r.repair_missing_quota(c)
         return AuditPage(results, next_cursor, matches)
 
     def repair_file(self, path: str, source: Path | None) -> AuditItem:

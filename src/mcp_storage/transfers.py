@@ -159,7 +159,7 @@ class Transfers:
             **{
                 k: v
                 for k, v in data.items()
-                if k not in ("space", "state", "compression", "policy")
+                if k not in ("space", "state", "compression", "policy", "deduplicated")
             },
             state=State(data["state"]),
             compression=Compression(data["compression"]),
@@ -240,7 +240,9 @@ class Transfers:
                     raise Conflict("Different content at destination")
                 expected_sha256 = current.info.sha256
             available = self.s.admin._quota(c).available_bytes
-            if expected_sha256 != sha256 and available is not None and size > available:
+            existing = self.db.find_blob(c, sha256)
+            duplicate = existing is not None and existing.size == size
+            if not duplicate and available is not None and size > available:
                 raise QuotaExceeded("Upload exceeds available quota")
             c.execute(
                 transfers.insert().values(
@@ -255,6 +257,7 @@ class Transfers:
                     expires=int(time.time()) + self.s._upload_idle_seconds,
                     compression=Compression(compression).value,
                     policy=policy.value,
+                    deduplicated=duplicate,
                     expected_sha256=expected_sha256,
                     generation=self.db.generation(c, path),
                 )
@@ -515,7 +518,12 @@ class Transfers:
         with self.db.engine.connect() as c:
             self.db.check_slot(c, path)
             available = self.s.admin._quota(c).available_bytes
-            if available is not None and size > available:
+            existing = self.db.find_blob(c, sha256)
+            if (
+                available is not None
+                and size > available
+                and (existing is None or existing.size != size)
+            ):
                 raise QuotaExceeded("Import exceeds available quota")
         conn, target = _connect(url, self.s._import_hosts)
 

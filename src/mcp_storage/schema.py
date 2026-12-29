@@ -56,6 +56,7 @@ history = table(
 )
 sa.Index("mcs_versions", history.c.space, history.c.lineage, history.c.removed, history.c.created)
 sa.Index("mcs_retained", history.c.space, history.c.digest)
+quota_pending = table("quota_pending")
 policy = table(
     "policy",
     sa.Column("quota", sa.BigInteger, nullable=True),
@@ -80,12 +81,15 @@ transfers = table(
     sa.Column("direct", sa.Boolean, nullable=False),
     sa.Column("compression", sa.String(16), nullable=False),
     sa.Column("policy", sa.String(16), nullable=False, server_default="create_only"),
+    sa.Column("deduplicated", sa.Boolean, nullable=False, server_default=sa.false()),
     sa.Column("expected_sha256", sa.String(64)),
     sa.Column("generation", sa.String(32)),
 )
-# An update fenced to the very same digest cannot grow logical storage.
+# Admission may reuse an existing object. Publication still checks actual usage.
 reservation_bytes = sa.case(
-    (transfers.c.expected_sha256 == transfers.c.digest, 0), else_=transfers.c.size
+    (transfers.c.deduplicated, 0),
+    (transfers.c.expected_sha256 == transfers.c.digest, 0),
+    else_=transfers.c.size,
 )
 parts = table(
     "parts",
@@ -98,7 +102,11 @@ sa.Index("mcs_expiring", transfers.c.space, transfers.c.state, transfers.c.expir
 
 # Content fingerprints also serve as the durable publication queue. A deleted
 # name remains dirty until its removal has reached the provider.
-recovery_state = table("recovery_state", sa.Column("checksum", sa.String(64)))
+recovery_state = table(
+    "recovery_state",
+    sa.Column("checksum", sa.String(64)),
+    sa.Column("ownership_checksum", sa.String(64)),
+)
 references = table(
     "references",
     sa.Column("kind", sa.String(8), primary_key=True),

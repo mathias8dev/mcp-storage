@@ -102,7 +102,7 @@ class Versions:
             c.execute(
                 files.update()
                 .where(db.scoped, files.c.path == path)
-                .values(digest=row.digest, archived=row.archived, meta=row.meta)
+                .values(watch_token=None, digest=row.digest, archived=row.archived, meta=row.meta)
             )
             return db.lookup(c, path).info
 

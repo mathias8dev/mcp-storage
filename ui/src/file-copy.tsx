@@ -11,7 +11,7 @@ const receipt = z.object({
     path: z.string().refine(path => !/[\\\x00-\x1f\x7f]/.test(path)
       && path.split("/").every(part => part && part !== "." && part !== "..")),
     state: z.enum(["queued", "copying", "verifying", "copied", "failed", "cancelled", "waiting"]),
-    current: z.boolean().nullish(), sha256: z.string().nullish(),
+    historical:z.boolean().optional(), current: z.boolean().nullish(), sha256: z.string().nullish(),
     retry_at: z.number().nullish(), policy: z.string().optional(), mode: z.string().optional(),
     size: z.number().int().nonnegative(),
     received: z.number().int().nonnegative(),
@@ -41,6 +41,7 @@ export function CopyFile({ client, path, route, destination, openFolder }: {
   const [target, setTarget] = useState(path);
   const [policy, setPolicy] = useState("skip_unchanged");
   const [mode, setMode] = useState("direct");
+  const [overwrite, setOverwrite] = useState(false);
   const [confirm, setConfirm] = useState(false);
   const touched = useRef(false);
   const [copy, setCopy] = useState<Receipt>(null);
@@ -53,6 +54,7 @@ export function CopyFile({ client, path, route, destination, openFolder }: {
     if (submitting) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
+    let delay = 1200;
     async function read() {
       try {
         const response = receipt.parse(await client.call(route.status_tool, { path }, controller.signal));
@@ -64,9 +66,13 @@ export function CopyFile({ client, path, route, destination, openFolder }: {
         }
         setCopy(response.copy);
         setStatusError("");
-        if (pending(response.copy)) timer = setTimeout(() => { void read(); }, 1200);
+        delay = 1200;
+        if (pending(response.copy)) timer = setTimeout(read, delay);
       } catch (error) {
-        if (!controller.signal.aborted) setStatusError(errorMessage(error));
+        if (controller.signal.aborted) return;
+        setStatusError(errorMessage(error));
+        delay = Math.min(30000, delay * 2);
+        timer = setTimeout(read, delay);
       }
     }
     void read();
@@ -100,7 +106,7 @@ export function CopyFile({ client, path, route, destination, openFolder }: {
   }
 
   return <section className="file-copy" aria-label={destination + " copy"}>
-    {route.options && <fieldset className="op-form" disabled={submitting || pending(copy)} onChange={() => { touched.current = true; }}>
+    {route.options && <fieldset className="op-form" disabled={submitting || pending(copy)} onChange={() => { touched.current = true; setOverwrite(false); }}>
       <label>Cloud destination<input value={target} onChange={e => setTarget(e.target.value)} /></label>
       <PolicySelect value={policy} change={setPolicy}/>
       <label>Source mode<select value={mode} onChange={e => setMode(e.target.value)}>
@@ -108,10 +114,15 @@ export function CopyFile({ client, path, route, destination, openFolder }: {
       </select></label>
     </fieldset>}
     <div className="actions">
-      <button className="primary" disabled={submitting || pending(copy)} onClick={() => { void submit(); }}>
+      <button className="primary" disabled={submitting || pending(copy)} onClick={() => { if (policy==="latest_only" && route.options) setOverwrite(true); else void submit(); }}>
         {copy?.state === "failed" ? "Retry " + destination + " copy" : "Copy to " + destination}
       </button>
-      {route.release_tool && copy?.current && copy.sha256 && (confirm
+      {overwrite && <div role="alert">
+        <p>Older versions of {target} will be removed after verification.</p>
+        <button onClick={()=>{setOverwrite(false);void submit();}}>Confirm latest only</button>
+        <button onClick={()=>setOverwrite(false)}>Cancel</button>
+      </div>}
+      {!statusError && route.release_tool && copy?.current && copy.sha256 && (confirm
         ? <><button disabled={submitting} onClick={() => void release()}>Confirm removal of original</button>
           <button onClick={() => setConfirm(false)}>Keep original</button></>
         : <button onClick={() => setConfirm(true)}>Release local file</button>)}
@@ -119,6 +130,7 @@ export function CopyFile({ client, path, route, destination, openFolder }: {
     </div>
     {copy && <div className="transfer-card" role="status">
       <strong>{copy.state === "copied" ? copy.current ? "Copied to " + destination : "Previous copy" : statusLabel[copy.state]}</strong>
+      {copy.historical && <small>Last successful backup for this source</small>}
       {copy.retry_at && <small>Next attempt {new Date(copy.retry_at * 1000).toLocaleString()}</small>}
       {pending(copy) && <>
         <progress aria-label="Bytes received" max={Math.max(copy.size, 1)} value={copy.received} />

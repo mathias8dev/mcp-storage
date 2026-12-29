@@ -380,3 +380,32 @@ def test_strict_tool_input_and_effects(factory):
                 assert tool.inputSchema["additionalProperties"] is False, tool.name
 
     asyncio.run(scenario())
+
+
+def test_invalid_boolean_never_enables_destructive_option(factory, tmp_path):
+    store = factory(root=tmp_path / "catalog")
+    source = tmp_path / "folder"
+    source.mkdir()
+    store.backups.register_directory("inbox", source)
+    server = FastMCP("strict")
+    register_storage_tools(server, store, features=StorageFeature)
+
+    async def scenario():
+        async with create_connected_server_and_client_session(server) as client:
+            response = await client.call_tool(
+                "storage_watch_folder",
+                {"source": "", "destination": "out", "delete_remote": "true"},
+            )
+            assert response.isError
+            assert not store.backups.list_watches()
+            watch = store.backups.watch_folder("", "out")
+            updated = await client.call_tool(
+                "storage_update_watch", {"watch": watch.id, "delete_remote": 1}
+            )
+            assert updated.isError
+            assert not store.backups.status(watch.id).delete_remote
+            wrong_quota = await client.call_tool("storage_set_quota", {"limit_bytes": True})
+            assert wrong_quota.isError
+            assert store.admin.quota().limit_bytes is None
+
+    asyncio.run(scenario())

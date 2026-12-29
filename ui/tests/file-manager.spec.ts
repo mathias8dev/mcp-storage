@@ -415,3 +415,36 @@ test("resume retention without resending the verified payload", async ({page, re
   await expect(page.getByText("Upload complete")).toBeVisible();
   expect(sent).toEqual(["storage_complete_upload"]);
 });
+
+
+test("latest only requires confirmation before reserving bytes",async ({page})=>{
+  const writes:string[]=[];
+  page.on("request", r=>{
+    if(r.method()==="POST" && r.url().endsWith("/mcp") && r.postDataJSON().params?.name==="storage_prepare_upload") writes.push(r.url());
+  });
+  await page.goto("/storage");
+  await page.getByLabel("Write policy").selectOption("latest_only");
+  await page.locator('input[type="file"]').setInputFiles({name:"latest.txt",mimeType:"text/plain",buffer:Buffer.from("one")});
+  const confirm=page.getByRole("button",{name:"Confirm latest only"});
+  await expect(confirm).toBeVisible();
+  expect(writes).toEqual([]);
+  await expect(page.getByLabel("Write policy")).toBeDisabled();
+  await expect(page.getByRole("button", {name: "Resume", exact: true})).toBeDisabled();
+  await confirm.click();
+  await expect(page.getByText("Upload complete")).toBeVisible();
+  expect(writes).toHaveLength(1);
+});
+
+test("a stale editor cannot replace concurrent metadata",async({page,request})=>{
+  const tool=toolCaller(request);
+  await page.goto("/storage");
+  await page.getByRole("grid").getByText("Notes.txt",{exact:true}).click();
+  await page.getByRole("button",{name:"Storage",exact:true}).click();
+  const panel=page.getByRole("dialog",{name:"Storage controls"});
+  await panel.getByLabel("Metadata (JSON)").fill('{"project":"stale"}');
+  const current=await tool("storage_file_info",{path:"Notes.txt"});
+  await tool("storage_set_metadata",{path:"Notes.txt",metadata:{project:"current"},expected_sha256:current.sha256});
+  await panel.getByText("Save metadata").click();
+  await expect(panel.getByRole("alert")).toContainText("Metadata changed");
+  expect((await tool("storage_file_info",{path:"Notes.txt"})).metadata.project).toBe("current");
+});

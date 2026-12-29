@@ -32,7 +32,7 @@ const copy = z.object({
 const manifest = z.union([
   z.object({
     title: z.string(), sources: z.array(z.discriminatedUnion("kind", [catalogSource, fileSource])),
-    copies: z.array(copy),
+    copies: z.array(copy), reopen_tool: z.string().optional(),
   }),
   z.object(catalogTools),
 ]);
@@ -45,6 +45,7 @@ export interface FileManagerConnection {
   sources: Source[];
   copies: FileCopy[];
   connection: Connection;
+  reopen?: () => Promise<void>;
 }
 
 export function catalogConnection(connection: Connection, source: z.infer<typeof catalogSource>): Connection {
@@ -73,6 +74,7 @@ function bind(
   result: ToolResult,
   call: (name: string, args: Record<string, unknown>, signal?: AbortSignal) => Promise<ToolResult>,
   openLink: Connection["openLink"],
+  onConnected: (connection: FileManagerConnection) => void,
 ): FileManagerConnection {
   const opened = manifest.parse(data(result));
   const configured = "sources" in opened ? opened : {
@@ -109,7 +111,18 @@ function bind(
     },
     openLink,
   };
-  return { ...configured, connection };
+  const opener = "reopen_tool" in opened ? opened.reopen_tool : undefined;
+  const reopen = opener && /^[a-zA-Z0-9_-]{0,40}open_file_manager$/.test(opener) ? async () => {
+    const next = bind(await call(opener,{}),call,openLink,onConnected);
+    if (JSON.stringify(next.sources)!==JSON.stringify(configured.sources)) onConnected(next);
+  } : undefined;
+  return { ...configured, connection, reopen };
+}
+
+// Progress extends an active call. An unresponsive peer still has a finite deadline.
+function requestOptions(name: string, signal?: AbortSignal) {
+  const long = /(?:complete_upload|verify_integrity|hydrate_file|evict_file|compress_file|offload_file|release_workspace_file)$/.test(name);
+  return { signal, timeout: long ? 900_000 : 240_000, onprogress: () => {}, resetTimeoutOnProgress: true };
 }
 
 export async function connect(
@@ -126,11 +139,11 @@ export async function connect(
     await client.connect(new StreamableHTTPClientTransport(url));
     const call = async (name: string, args: Record<string, unknown>, signal?: AbortSignal) =>
       CallToolResultSchema.parse(await client.callTool(
-        { name, arguments: args }, CallToolResultSchema, { signal, timeout: 240_000 },
+        { name, arguments: args }, CallToolResultSchema, requestOptions(name,signal),
       ));
     onConnected(bind(await call(opener, {}), call, async (url) => {
       window.open(url, "_blank", "noopener,noreferrer");
-    }));
+    }, onConnected));
     return;
   }
   const app = new App({ name: "Storage File Manager", version: "1.0.0" });
@@ -139,11 +152,11 @@ export async function connect(
       onConnected(bind(
         result,
         (name, args, signal) =>
-          app.callServerTool({ name, arguments: args }, { signal, timeout: 240_000 }),
+          app.callServerTool({ name, arguments: args }, requestOptions(name,signal)),
         async (url) => {
           const result = await app.openLink({ url });
           if (result.isError) throw new Error("The host could not open this link");
-        },
+        }, onConnected,
       ));
     } catch (error) {
       onError(error);

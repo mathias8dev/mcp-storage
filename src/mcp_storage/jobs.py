@@ -14,6 +14,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
+from itertools import batched
 from pathlib import Path
 from threading import Event, Thread
 from typing import TYPE_CHECKING, Protocol
@@ -53,6 +54,11 @@ class Direction(StrEnum):
     DOWNLOAD = "download"
 
 
+class _RestorePhase(StrEnum):
+    PUBLISHING = "publishing"
+    PUBLISHED = "published"
+
+
 class JobState(StrEnum):
     QUEUED = "queued"
     RUNNING = "running"
@@ -76,6 +82,7 @@ class Job:
     policy: UploadPolicy = UploadPolicy.CREATE_ONLY
     failures: int = 0
     sha256: str | None = None
+    destination: str | None = None
 
 
 def _job(row: WorkRow) -> Job:
@@ -92,6 +99,7 @@ def _job(row: WorkRow) -> Job:
         UploadPolicy(row["policy"]),
         row["failures"],
         row["digest"],
+        row["local"] if row["direction"] == Direction.DOWNLOAD and row["provider"] else None,
     )
 
 
@@ -131,6 +139,7 @@ class TransferJobs:
     def __init__(self, store: "Storage", shared_group: str | None = None):
         self.s = store
         self._history = ""
+        self._discard_snapshot: Callable[[UploadOrigin], None] | None = None
         self._sinks: dict[str, Callable[[str, str, int, str], DownloadSink]] = {}
         self._sources: dict[str, Callable[[RangeSource], RangeAccess]] = {}
         scope = (
@@ -177,51 +186,107 @@ class TransferJobs:
         tree = recovery.tree
 
         def read(key: str) -> tuple[tuple[str, bytes], int]:
-            raw = tree.read(key)
+            try:
+                raw = tree.read(key)
+            except IntegrityError:
+                raw = b""
             return (key, raw), len(raw)
 
         with self._db() as db:
-            db.execute("BEGIN IMMEDIATE")
-            if not db.execute(
-                "SELECT 1 FROM imported_receipts WHERE scope=?", (prefix,)
-            ).fetchone():
-                keys = (
-                    e.path for e in tree.op.list(prefix, recursive=True) if not e.path.endswith("/")
-                )
-                for key, raw in tree.pool.map(keys, read, ordered=False):
-                    data = decode(raw)
-                    ident = checked_hex(data["id"], 32)
-                    size = data["size"]
-                    attempts = data["attempts"]
-                    if (
-                        key != prefix + ident
-                        or data["namespace"] != self.s._space
-                        or type(size) is not int
-                        or not 0 <= size < 2**63
-                        or type(attempts) is not int
-                        or not 1 <= attempts < 2**63
+            if db.execute("SELECT 1 FROM imported_receipts WHERE scope=?", (prefix,)).fetchone():
+                self._history = prefix
+                return
+        keys = (e.path for e in tree.op.list(prefix, recursive=True) if not e.path.endswith("/"))
+        invalid = 0
+        for batch in batched(tree.pool.map(keys, read, ordered=False), 128):
+            with self._db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                for key, raw in batch:
+                    try:
+                        self._import_receipt(db, prefix, key, raw)
+                    except (
+                        IntegrityError,
+                        Invalid,
+                        TypeError,
+                        KeyError,
+                        ValueError,
+                        AttributeError,
                     ):
-                        raise IntegrityError("Invalid job receipt")
-                    created = db.execute(
-                        """INSERT INTO jobs(id,path,local,direction,state,size,confirmed,
-                             digest,compression,policy,attempts) VALUES(?,?,'',?,'done',?,?,?,?,?,?)
-                             ON CONFLICT(id) DO NOTHING""",
-                        (
-                            ident,
-                            logical(data["path"]),
-                            Direction(data["direction"]),
-                            size,
-                            size,
-                            checked_hex(data["digest"]),
-                            Compression.NONE,
-                            UploadPolicy(data["policy"]),
-                            attempts,
-                        ),
-                    )
-                    if created.rowcount and data["origin"] is not None:
-                        self._add_origin(db, ident, UploadOrigin(**data["origin"]))
-                db.execute("INSERT INTO imported_receipts(scope) VALUES(?)", (prefix,))
+                        invalid += 1
+        # Do not keep the shared work queue locked during cloud pagination.
+        for ids in batched(tree.required_ids(prefix), 128):
+            with self._db() as db:
+                placeholders = ",".join("?" for _ in ids)
+                count = db.execute(
+                    f"SELECT COUNT(*) FROM jobs WHERE id IN ({placeholders})", ids
+                ).fetchone()
+                invalid += len(ids) - (count[0] if count else 0)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if invalid:
+                db.execute(
+                    "INSERT INTO history_issues(scope,invalid) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET invalid=excluded.invalid",
+                    (prefix, invalid),
+                )
+            else:
+                db.execute("DELETE FROM history_issues WHERE scope=?", (prefix,))
+                db.execute(
+                    "INSERT INTO imported_receipts(scope) VALUES(?) ON CONFLICT DO NOTHING",
+                    (prefix,),
+                )
         self._history = prefix
+
+    def _history_ok(self) -> bool:
+        if not self._history:
+            return True
+        with self._db() as db:
+            return (
+                db.execute(
+                    "SELECT 1 FROM history_issues WHERE scope=?", (self._history,)
+                ).fetchone()
+                is None
+            )
+
+    def _import_receipt(self, db: WorkDB, prefix: str, key: str, raw: bytes) -> None:
+        data = decode(raw)
+        ident = checked_hex(data["id"], 32)
+        size = data["size"]
+        attempts = data["attempts"]
+        if (
+            key != prefix + ident
+            or data["namespace"] != self.s._space
+            or type(size) is not int
+            or not 0 <= size < 2**63
+            or type(attempts) is not int
+            or not 1 <= attempts < 2**63
+        ):
+            raise IntegrityError("Invalid job receipt")
+        origin = UploadOrigin(**data["origin"]) if data["origin"] is not None else None
+        target = data.get("destination")
+        if target is not None:
+            logical(target)
+            if data["direction"] != Direction.DOWNLOAD:
+                raise IntegrityError("Invalid restore destination")
+        created = db.execute(
+            """INSERT INTO jobs(id,path,local,provider,direction,state,size,confirmed,
+                 digest,compression,policy,attempts) VALUES(?,?,?,?,?,'done',?,?,?,?,?,?)
+                 ON CONFLICT(id) DO NOTHING""",
+            (
+                ident,
+                logical(data["path"]),
+                target or "",
+                "recovered" if target else None,
+                Direction(data["direction"]),
+                size,
+                size,
+                checked_hex(data["digest"]),
+                Compression.NONE,
+                UploadPolicy(data["policy"]),
+                attempts,
+            ),
+        )
+        if created.rowcount and origin:
+            self._add_origin(db, ident, origin)
 
     @staticmethod
     def _add_origin(db: WorkDB, ident: str, origin: UploadOrigin) -> None:
@@ -278,9 +343,10 @@ class TransferJobs:
                     policy=row["policy"],
                     attempts=row["attempts"],
                     origin=origin,
+                    destination=_job(row).destination,
                 )
             )
-        recovery.tree.write_record(self._history + checked_hex(ident, 32), raw)
+        recovery.tree.publish_operation(self._history + checked_hex(ident, 32), raw)
 
     def register_range_source(
         self, provider: str, resolve: Callable[[RangeSource], RangeAccess]
@@ -405,6 +471,10 @@ class TransferJobs:
     def _restore(self, row: WorkRow) -> None:
         from .download import _remaining
 
+        if row["revision"] == _RestorePhase.PUBLISHED:
+            # Only the history publication remains. Retrying it must not
+            # recreate a destination the user could have moved or deleted.
+            return
         resolve = self._sinks.get(row["provider"])
         if resolve is None:
             raise Deferred(1, "Restore provider unavailable")
@@ -427,10 +497,47 @@ class TransferJobs:
                 progress(offset)
         if offset != row["size"]:
             raise IntegrityError("Incomplete restore")
+        # A receiver may hash a large staged file before acquiring the writer
+        # lock. commit must then compare the verified revision atomically.
+        prepare_commit = getattr(sink, "prepare_commit", None)
+        if prepare_commit is not None:
+            prepare_commit()
+        # The receiver and the queue cannot share a transaction. Persist the
+        # uncertain interval before sending the commit, even for empty files.
+        self._restore_phase(row, _RestorePhase.PUBLISHING)
         with self.s._db.locked() as c:
             self.s._confirm(c, rec)
             control.get().check()
             sink.commit()
+        self._restore_phase(row, _RestorePhase.PUBLISHED)
+
+    def _restore_phase(self, row: WorkRow, phase: _RestorePhase) -> None:
+        with self._db() as db:
+            changed = db.execute(
+                "UPDATE jobs SET revision=? WHERE id=? AND owner=? AND (cancel=0 OR ?)",
+                (phase, row["id"], row["owner"], phase == _RestorePhase.PUBLISHED),
+            )
+            if changed.rowcount != 1:
+                raise Interrupted("Restore cancelled or lease lost")
+
+    def _committed(self, db: WorkDB, ident: str) -> bool:
+        row = db.execute("SELECT * FROM jobs WHERE id=?", (ident,)).fetchone()
+        if not row or row["direction"] != Direction.DOWNLOAD:
+            return self._receipt(ident) is not None
+        if row["revision"] != _RestorePhase.PUBLISHING:
+            return bool(row["revision"] == _RestorePhase.PUBLISHED)
+        resolve = self._sinks.get(row["provider"])
+        if resolve is None:
+            raise Conflict("Restore provider unavailable for reconciliation")
+        sink = resolve(ident, row["local"], row["size"], row["digest"])
+        probe = getattr(sink, "published", None)
+        if probe is None:
+            # Older receivers can only settle an ambiguous commit by replay.
+            return True
+        if not probe():
+            return False
+        db.execute("UPDATE jobs SET revision=? WHERE id=?", (_RestorePhase.PUBLISHED, ident))
+        return True
 
     def enqueue_download(self, path: str, destination: Path) -> Job:
         self.s._require(Permission.MANAGE, Permission.READ)
@@ -567,32 +674,57 @@ class TransferJobs:
                 raise Missing("No such transfer")
             return _job(row)
 
-    def list_jobs(self, *, limit: int = 100, after: str | None = None) -> list[Job]:
+    def list_jobs(
+        self, *, limit: int = 100, after: str | None = None, recent_first: bool = False
+    ) -> list[Job]:
+        """Order by ID or newest local submission first. Pass the last returned ID as cursor."""
+        size = page_size(limit)
         with self._db() as db:
-            return [
-                _job(row)
-                for row in db.execute(
-                    "SELECT * FROM jobs WHERE id>? ORDER BY id LIMIT ?",
-                    (after or "", page_size(limit)),
+            if recent_first:
+                if after:
+                    rows = db.execute(
+                        "SELECT * FROM jobs WHERE rowid<(SELECT rowid FROM jobs WHERE id=?) ORDER BY rowid DESC LIMIT ?",
+                        (after, size),
+                    )
+                else:
+                    rows = db.execute("SELECT * FROM jobs ORDER BY rowid DESC LIMIT ?", (size,))
+            else:
+                rows = db.execute(
+                    "SELECT * FROM jobs WHERE id>? ORDER BY id LIMIT ?", (after or "", size)
                 )
-            ]
+            return [_job(row) for row in rows]
 
     def cancel(self, ident: str) -> Job:
         with self._db() as db:
-            db.execute(
-                """UPDATE jobs SET cancel=1,
+            db.execute("BEGIN IMMEDIATE")
+            if self._committed(db, ident):
+                db.execute(
+                    """UPDATE jobs SET cancel=0,retry_at=0 WHERE id=?
+                            AND state IN ('waiting','running')""",
+                    (ident,),
+                )
+            else:
+                db.execute(
+                    """UPDATE jobs SET cancel=1,
                 state=CASE WHEN state='running' AND expires>? THEN state ELSE 'cancelled' END
                 WHERE id=? AND state IN ('queued','waiting','running')""",
-                (work_clock(db, time.time), ident),
-            )
+                    (work_clock(db, time.time), ident),
+                )
         result = self.status(ident)
         if result.state == JobState.CANCELLED:
-            self.discard_work(ident)
+            self._discard_stopped(ident, explicit=False)
             return self.status(ident)
         return result
 
+    def register_snapshot_cleanup(self, discard: Callable[[UploadOrigin], None]) -> None:
+        """Register trusted cleanup for host-owned staging, separate from cancellation."""
+        self._discard_snapshot = discard
+
     def discard_work(self, ident: str) -> None:
-        """Drop stopped job work, including any unpublished receiver prefix."""
+        """Drop stopped job work, including any unpublished receiver prefix and host snapshot."""
+        self._discard_stopped(ident, explicit=True)
+
+    def _discard_stopped(self, ident: str, *, explicit: bool) -> None:
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             # Serialize cleanup with retry even when the work queue is shared.
@@ -612,6 +744,16 @@ class TransferJobs:
                     raise Conflict("Restore provider unavailable for cleanup")
                 resolve(ident, row["local"], row["size"], row["digest"]).discard()
                 db.execute("UPDATE jobs SET confirmed=0 WHERE id=?", (ident,))
+            if explicit and self._discard_snapshot and row["direction"] == Direction.UPLOAD:
+                origin = db.execute(
+                    "SELECT * FROM job_origins WHERE job=? AND snapshot=1", (ident,)
+                ).fetchone()
+                if origin:
+                    self._discard_snapshot(
+                        UploadOrigin(
+                            origin["source"], origin["stamp"], origin["submitted_ns"], True
+                        )
+                    )
             self._discard(ident)
 
     def retry(self, ident: str) -> Job:
@@ -677,6 +819,9 @@ class TransferJobs:
         if policy in (UploadPolicy.LATEST_ONLY, UploadPolicy.VERSIONED):
             self.s._require(Permission.DELETE)
         db = self.s._db
+        with self._db() as work:
+            link = work.execute("SELECT watch FROM links WHERE job=?", (row["id"],)).fetchone()
+            watch = link["watch"] if link else None
         with db.transaction() as c:
             receipt = c.scalar(
                 sa.select(job_commits.c.revision).where(
@@ -713,7 +858,16 @@ class TransferJobs:
             if current and current.info.sha256 == prepared.digest:
                 if track := control.get().prepared:
                     track(prepared.digest)
-                return self._finish_upload(current, policy, generation, verify=prepared.verify)
+
+                def adopt(rec: Record) -> None:
+                    prepared.verify()
+                    with db.transaction() as c:
+                        if db.generation(c, path) != generation or db.lookup(c, path) != rec:
+                            raise Conflict("Destination changed during adoption")
+                        control.get().check()
+                        self.s._commit_upload(c, rec, row["id"], watch)
+
+                return self._finish_upload(current, policy, generation, adopt=adopt)
             if current and policy == UploadPolicy.SKIP_UNCHANGED:
                 raise Conflict("Different content at destination")
             self.s._save(
@@ -723,6 +877,7 @@ class TransferJobs:
                 current.info.sha256 if current else None,
                 None,
                 job_id=row["id"],
+                watch=watch,
                 baseline=current,
                 generation=generation,
                 work=self._work(row["id"]),
@@ -794,14 +949,14 @@ class TransferJobs:
         policy: UploadPolicy,
         generation: str,
         *,
-        verify: Callable[[], None] | None = None,
+        adopt: Callable[[Record], None] | None = None,
         payload_verified: bool = False,
     ) -> str:
         self.s._verify_record(
             rec, reconcile=True, generation=generation, payload_verified=payload_verified
         )
-        if verify is not None:
-            verify()
+        if adopt is not None:
+            adopt(rec)
         if policy == UploadPolicy.LATEST_ONLY:
             self.s._prune_verified(rec, generation)
         return rec.link()
@@ -812,11 +967,11 @@ class TransferJobs:
         if row is None:
             return self.status(ident)
         cancelled_before_resume = bool(row["cancel"])
-        if cancelled_before_resume and self._receipt(ident) is not None:
-            # Publication is already committed. Cancellation cannot undo the receipt.
+        if cancelled_before_resume:
             with self._db() as db:
-                db.execute("UPDATE jobs SET cancel=0 WHERE id=? AND owner=?", (ident, owner))
-            cancelled_before_resume = False
+                if self._committed(db, ident):
+                    db.execute("UPDATE jobs SET cancel=0 WHERE id=? AND owner=?", (ident, owner))
+                    cancelled_before_resume = False
         stop, cancel = Event(), Event()
 
         def heartbeat() -> None:
@@ -915,13 +1070,22 @@ class TransferJobs:
             stop.set()
             worker.join()
         with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if (
+                state != JobState.DONE
+                and db.execute("SELECT 1 FROM jobs WHERE id=? AND cancel<>0", (ident,)).fetchone()
+                and self._committed(db, ident)
+            ):
+                db.execute("UPDATE jobs SET cancel=0 WHERE id=? AND owner=?", (ident, owner))
+                if state == JobState.CANCELLED:
+                    state = JobState.WAITING
             retry = work_clock(db, time.time) + retry_delay if retry_delay else 0
             if (
                 db.execute(
                     """UPDATE jobs SET owner=NULL,expires=0,
                  state=CASE WHEN cancel<>0 AND ?!='done' THEN 'cancelled' ELSE ? END,
                  confirmed=CASE WHEN ?='done' THEN size ELSE confirmed END,
-                 error=?,retry_at=?,failures=?,revision=? WHERE id=? AND owner=?""",
+                 error=?,retry_at=?,failures=?,revision=COALESCE(?, revision) WHERE id=? AND owner=?""",
                     (state, state, state, error, retry, failures, revision, ident, owner),
                 ).rowcount
                 != 1
@@ -934,10 +1098,13 @@ class TransferJobs:
                         job_commits.c.space == self.s._space, job_commits.c.id == ident
                     )
                 )
-            self._discard(ident)
+            if self._discard_snapshot:
+                self._discard_stopped(ident, explicit=True)
+            else:
+                self._discard(ident)
         result = self.status(ident)
         if result.state == JobState.CANCELLED:
-            self.discard_work(ident)
+            self._discard_stopped(ident, explicit=False)
             return self.status(ident)
         return result
 

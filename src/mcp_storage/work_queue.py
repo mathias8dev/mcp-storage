@@ -28,6 +28,8 @@ JOB_INDEXES = (
 )
 
 WATCHES = (
+    "CREATE TABLE IF NOT EXISTS watch_publications(address TEXT PRIMARY KEY, payload TEXT)",
+    "CREATE TABLE IF NOT EXISTS history_issues(scope TEXT PRIMARY KEY, invalid BIGINT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS imported_receipts(scope TEXT PRIMARY KEY)",
     """CREATE TABLE IF NOT EXISTS job_origins(
         job TEXT PRIMARY KEY, source TEXT NOT NULL, stamp TEXT NOT NULL,
@@ -54,6 +56,7 @@ WATCHES = (
         watch TEXT NOT NULL, relative TEXT NOT NULL, job TEXT NOT NULL,
         pass BIGINT NOT NULL, previous TEXT NOT NULL, released INTEGER DEFAULT 0,
         PRIMARY KEY(watch,relative))""",
+    "CREATE INDEX IF NOT EXISTS link_job ON links(job)",
     "CREATE INDEX IF NOT EXISTS pending_release ON links(watch,released,job)",
     "CREATE INDEX IF NOT EXISTS unseen ON links(watch,pass)",
 )
